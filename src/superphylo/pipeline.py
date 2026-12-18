@@ -49,7 +49,7 @@ def run_pipeline(cfg: RunConfig) -> Dict:
     cons_stats = build_consensus(
         tree_files,
         consensus_nwk,
-        mre_bin=cfg.tools.mre_consensus,
+        supermre_bin=cfg.tools.supermre,
         threads=cfg.threads,
         stats_json=out / "trees" / "consensus_stats.json",
     )

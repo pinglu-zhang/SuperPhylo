@@ -5,12 +5,12 @@ BIN_DIR := bin
 
 .PHONY: all clean
 
-all: $(BIN_DIR)/mre_consensus
+all: $(BIN_DIR)/supermre
 
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/mre_consensus: cpp/mre_consensus.cpp | $(BIN_DIR)
+$(BIN_DIR)/supermre: cpp/supermre.cpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 clean:

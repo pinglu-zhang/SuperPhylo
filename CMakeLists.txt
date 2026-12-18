@@ -9,8 +9,8 @@ find_package(OpenMP)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
 
-add_executable(mre_consensus cpp/mre_consensus.cpp)
-target_compile_options(mre_consensus PRIVATE -O3 -Wall -Wextra)
+add_executable(supermre cpp/supermre.cpp)
+target_compile_options(supermre PRIVATE -O3 -Wall -Wextra)
 if(OpenMP_CXX_FOUND)
-    target_link_libraries(mre_consensus PRIVATE OpenMP::OpenMP_CXX)
+    target_link_libraries(supermre PRIVATE OpenMP::OpenMP_CXX)
 endif()

@@ -43,7 +43,7 @@ class ToolPaths:
     supermuscle: Optional[Path] = None
     superfasttree: Optional[Path] = None
     veryfasttree: Optional[Path] = None
-    mre_consensus: Optional[Path] = None
+    supermre: Optional[Path] = None
     zstd: Optional[Path] = None
 
     @classmethod
@@ -78,10 +78,10 @@ class ToolPaths:
                 ["VeryFastTree", "veryfasttree"],
                 [],
             ),
-            mre_consensus=find_one(
-                "SUPERPHYLO_MRE_CONSENSUS",
-                ["mre_consensus"],
-                [bin_dir / "mre_consensus", bin_dir / "mre_consensus.exe"],
+            supermre=find_one(
+                "SUPERPHYLO_SUPERMRE",
+                ["supermre"],
+                [bin_dir / "supermre", bin_dir / "supermre.exe"],
             ),
             zstd=find_one("SUPERPHYLO_ZSTD", ["zstd"], []),
         )
@@ -91,7 +91,7 @@ class ToolPaths:
             "supermuscle": str(self.supermuscle) if self.supermuscle else None,
             "superfasttree": str(self.superfasttree) if self.superfasttree else None,
             "veryfasttree": str(self.veryfasttree) if self.veryfasttree else None,
-            "mre_consensus": str(self.mre_consensus) if self.mre_consensus else None,
+            "supermre": str(self.supermre) if self.supermre else None,
             "zstd": str(self.zstd) if self.zstd else None,
         }
 

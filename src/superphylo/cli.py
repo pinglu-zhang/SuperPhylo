@@ -20,13 +20,13 @@ from .qc import run_input_qc
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="superphylo",
-        description="SuperPhylo: perturbation-ensemble phylogenetics, rogue-resistant MRE consensus, and analysis.",
+        description="SuperPhylo: perturbation-ensemble phylogenetics, SuperMRE consensus, and analysis.",
     )
     ap.add_argument("--version", action="version", version=f"superphylo {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
     # doctor
-    sub.add_parser("doctor", help="Verify external engines (SuperMUSCLE, SuperFastTree, VeryFastTree, mre_consensus)")
+    sub.add_parser("doctor", help="Verify external engines (SuperMUSCLE, SuperFastTree, VeryFastTree, SuperMRE)")
 
     # qc
     p_qc = sub.add_parser("qc", help="Inspect FASTA input quality, alphabet, lengths, and ID hygiene")
@@ -34,9 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("-o", "--output-dir", type=Path, required=True, help="Output directory for QC summary")
 
     # consensus
-    p_con = sub.add_parser("consensus", help="Build strictly binary MRE v2.0 consensus tree from replicate Newicks")
+    p_con = sub.add_parser("consensus", help="Build strictly binary SuperMRE consensus tree from replicate Newicks")
     p_con.add_argument("-o", "--output", type=Path, required=True, help="Output consensus Newick path")
-    p_con.add_argument("--threads", type=int, default=None, help="OpenMP threads for mre_consensus")
+    p_con.add_argument("--threads", type=int, default=None, help="OpenMP threads for supermre")
     p_con.add_argument("--stats", type=Path, default=None, help="Optional JSON path for consensus statistics")
     p_con.add_argument("trees", nargs="+", type=Path, help="Input replicate Newick tree files")
 

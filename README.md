@@ -10,7 +10,7 @@ SuperPhylo integrates two external high-performance core engines with a unified 
   - Input FASTA QC & optional deduplication
   - Perturbation MSA ensemble orchestration & streaming column trimming (`gap90`, occupancy filtering)
   - Multi-GPU / multi-node / multi-CPU replicate tree scheduling with `/dev/shm` staging, telemetry, and atomic resume
-  - Native C++17 **Rogue-Resistant Landmark MRE Consensus** (`cpp/mre_consensus.cpp`, `N = 510,871 × 25` trees in `< 10 s`) + optional ML branch-length refitting
+  - Native C++17 **SuperMRE** — landmark-guided tree-median extended majority-rule consensus (`cpp/supermre.cpp`, `N = 510,871 × 25` trees in `< 10 s`) + optional ML branch-length refitting
   - Downstream phylogenetic analysis: rogue-taxon & clade stability diagnostics, replicate convergence curves, taxonomic monophyly / single-edge clade F1, and reference-tree benchmarking
 
 ## Architecture Overview
@@ -22,7 +22,7 @@ FASTA Input
    ├─► 2. msa       : SuperMUSCLE stratified perturbation ensemble (K=13/25 replicates) + MaxCC ranking
    ├─► 3. trim      : Streaming MSA column trimming (e.g. gap90) & alignment stats
    ├─► 4. tree      : SuperFastTree (CUDA/CPU) or VeryFastTree parallel replicate inference
-   ├─► 5. consensus : Native C++17 Landmark MRE consensus + ML branch-length refit + support annotation
+   ├─► 5. consensus : Native C++17 SuperMRE consensus + ML branch-length refit + support annotation
    └─► 6. analyze   : Rogue-taxon diagnostics, K-convergence, taxonomic monophyly, benchmark scoring & reports
 ```
 
@@ -38,7 +38,7 @@ make
 cmake -B build && cmake --build build
 ```
 
-This compiles `bin/mre_consensus` (C++17 + OpenMP, zero external dependencies).
+This compiles `bin/supermre` (C++17 + OpenMP, zero external dependencies).
 
 ### 2. Install Python CLI (`superphylo`)
 
@@ -68,7 +68,7 @@ superphylo eval --pred consensus.nwk --truth true_tree.nwk --taxonomy tax.tsv
 ```text
 SuperPhylo/
 ├── cpp/                     # Standalone C++17 + OpenMP high-performance kernels
-│   └── mre_consensus.cpp    # Rogue-resistant landmark MRE consensus engine (v2.0)
+│   └── supermre.cpp         # SuperMRE: landmark-guided tree-median MRE consensus engine
 ├── src/superphylo/          # Python workflow orchestration & phylogenetic analysis package
 │   ├── cli.py               # Unified `superphylo` CLI entrypoint
 │   ├── config.py            # Run configuration & external binary discovery
@@ -77,7 +77,7 @@ SuperPhylo/
 │   ├── msa.py               # SuperMUSCLE perturbation ensemble driver
 │   ├── trim.py              # Column trimming & alignment filtering
 │   ├── tree.py              # SuperFastTree / VeryFastTree multi-worker scheduler
-│   ├── consensus.py         # Native MRE consensus + ML branch-length refitting
+│   ├── consensus.py         # SuperMRE consensus wrapper + ML branch-length refitting
 │   ├── pipeline.py          # End-to-end orchestrator
 │   └── analysis/            # Downstream phylogenetic & ensemble analysis modules
 │       ├── topology.py      # Newick parser, 128-bit split hashing, RF & polytomy metrics

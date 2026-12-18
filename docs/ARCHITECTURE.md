@@ -4,15 +4,15 @@
 
 1. **Clean Separation of Engines vs. Framework**:
    - Alignment (`SuperMUSCLE`) and ML tree search (`SuperFastTree` / `VeryFastTree`) live in their own dedicated repositories and are invoked via clean, configurable CLI adapters.
-   - `SuperPhylo` owns everything around them: input QC, perturbation ensemble generation, MSA trimming, multi-GPU/multi-CPU replicate scheduling, **native C++17 rogue-resistant MRE consensus**, branch-length refitting, ensemble uncertainty/rogue analysis, taxonomic evaluation, and reproducible reporting.
+   - `SuperPhylo` owns everything around them: input QC, perturbation ensemble generation, MSA trimming, multi-GPU/multi-CPU replicate scheduling, **native C++17 SuperMRE consensus**, branch-length refitting, ensemble uncertainty/rogue analysis, taxonomic evaluation, and reproducible reporting.
 2. **Scale-Free Performance (`10^2` to `5×10^5+` Taxa)**:
-   - Computationally heavy per-leaf / per-column operations (`mre_consensus`, streaming MSA trimming, 128-bit split evaluation) live in standalone C++17 + OpenMP binaries under `cpp/`.
+   - Computationally heavy per-leaf / per-column operations (`supermre`, streaming MSA trimming, 128-bit split evaluation) live in standalone C++17 + OpenMP binaries under `cpp/`.
    - Large intermediate alignments are stored compressed (`.afa.zst`) and staged in `/dev/shm` only during active compute.
 3. **Resumable, Auditable, Paper-Grade Execution**:
    - Every replicate produces an atomic completion marker (`done.ok` / `*.json`) recording wall time, peak RSS, GPU VRAM, input/output SHA-256 hashes, and Gamma20 LogLk.
    - Re-running any stage automatically skips completed replicates.
 4. **Zero Overfitting & Parameter Discipline**:
-   - The core `mre_consensus` binary has zero dataset-specific heuristics and zero CLI tuning knobs (`mre_consensus <out.nwk> <tree1.nwk> ...`).
+   - The core `supermre` binary has zero dataset-specific heuristics and zero CLI tuning knobs (`supermre <out.nwk> <tree1.nwk> ...`).
 
 ---
 
@@ -40,8 +40,8 @@
   1. **Single-node multi-worker** (e.g., `8 × 16t` CPU workers with memory gates for `>= 150K` taxa),
   2. **Shared-storage multi-GPU work-stealing** (atomic lock-directory workers across multiple GPU nodes).
 
-### Stage 5: Rogue-Resistant MRE Consensus & Refitting (`cpp/mre_consensus.cpp` + `src/superphylo/consensus.py`)
-- **Core Algorithm (`cpp/mre_consensus.cpp`, v2.0)**:
+### Stage 5: SuperMRE Consensus & Refitting (`cpp/supermre.cpp` + `src/superphylo/consensus.py`)
+- **Core Algorithm (`cpp/supermre.cpp` — SuperMRE, Landmark-guided Tree-Median MRE)**:
   1. Parses arbitrary-degree unrooted Newick replicate trees, preserving both local support `s_e` and evolutionary branch lengths `l_e`.
   2. Computes scale-free branch evidence `w_e = s_e * l_e / (l_e + median_l)`.
   3. Locks the exact strict-majority (`> R/2`) backbone.
@@ -74,7 +74,7 @@
 │   └── trimmed/               # Trimmed MSAs (e.g. gap90/*.afa.zst)
 ├── trees/
 │   ├── replicates/            # Individual replicate ML trees (<rep>.nwk + logs + telemetry)
-│   ├── consensus_topo.nwk     # Strictly binary MRE v2.0 consensus topology
+│   ├── consensus_topo.nwk     # Strictly binary SuperMRE consensus topology
 │   ├── consensus_mllen.nwk    # Consensus tree with ML refitted branch lengths (optional)
 │   └── consensus_stats.json   # MRC/MRE split counts, projection rounds, elapsed_s
 └── analysis/
@@ -88,6 +88,6 @@
 
 ## 4. Implementation Roadmap
 
-- **Milestone 1 (Complete)**: Repository scaffold, build system (`Makefile` / `CMakeLists.txt` / `pyproject.toml`), core C++17 `mre_consensus` v2.0 engine, `superphylo` CLI & config/binary discovery, consensus wrapper, and `topology.py` core.
+- **Milestone 1 (Complete)**: Repository scaffold, build system (`Makefile` / `CMakeLists.txt` / `pyproject.toml`), core C++17 `SuperMRE` (`cpp/supermre.cpp`) engine, `superphylo` CLI & config/binary discovery, consensus wrapper, and `topology.py` core.
 - **Milestone 2**: Native C++17 `cpp/fast_trim.cpp` (streaming `gap90` trimmer) and `cpp/tree_eval.cpp` (unified 128-bit RF/depth/monophyly evaluator), plus complete `qc.py`, `msa.py`, `trim.py`, and `tree.py` drivers.
 - **Milestone 3**: Full `analysis/` suite (`rogue.py`, `convergence.py`, `taxonomy.py`, `report.py`) and end-to-end integration tests on small and large datasets.

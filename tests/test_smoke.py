@@ -9,7 +9,8 @@ from pathlib import Path
 from superphylo.analysis.benchmark import evaluate_against_reference
 from superphylo.analysis.taxonomy import evaluate_monophyly
 from superphylo.analysis.topology import inspect_tree, normalized_rf
-from superphylo.config import stratified_replicates
+from superphylo.config import ToolPaths, stratified_replicates
+from superphylo.consensus import build_consensus
 from superphylo.qc import run_input_qc
 
 
@@ -49,6 +50,24 @@ class SuperPhyloSmokeTest(unittest.TestCase):
             mono = evaluate_monophyly(t1, tax)
             self.assertEqual(mono["monophyletic"], 2)
             self.assertAlmostEqual(mono["mean_f1"], 100.0)
+
+    def test_supermre_consensus(self) -> None:
+        binary = ToolPaths.discover().supermre
+        if binary is None:
+            self.skipTest("bin/supermre not built")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t1 = root / "t1.nwk"
+            t2 = root / "t2.nwk"
+            t3 = root / "t3.nwk"
+            t1.write_text("((A:0.1,B:0.1)0.95:0.2,(C:0.1,(D:0.1,E:0.1)0.9:0.2)0.9:0.2);\n", encoding="utf-8")
+            t2.write_text("((A:0.1,B:0.1)0.95:0.2,(C:0.1,(D:0.1,E:0.1)0.9:0.2)0.9:0.2);\n", encoding="utf-8")
+            t3.write_text("((A:0.1,B:0.1)0.95:0.2,(D:0.1,(C:0.1,E:0.1)0.9:0.2)0.9:0.2);\n", encoding="utf-8")
+            out_nwk = root / "cons.nwk"
+            meta = build_consensus([t1, t2, t3], out_nwk, supermre_bin=binary)
+            self.assertEqual(meta["n_leaves"], 5)
+            self.assertEqual(meta["mre_splits"], 2)
+            self.assertAlmostEqual(normalized_rf(out_nwk, t1), 0.0)
 
 
 if __name__ == "__main__":

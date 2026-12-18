@@ -1,4 +1,4 @@
-"""Consensus tree construction (native C++17 mre_consensus v2.0) and ML branch-length refitting."""
+"""SuperMRE consensus tree construction (native C++17 engine) and ML branch-length refitting."""
 
 from __future__ import annotations
 
@@ -15,16 +15,16 @@ def build_consensus(
     tree_paths: List[Path],
     out_nwk: Path,
     *,
-    mre_bin: Optional[Path] = None,
+    supermre_bin: Optional[Path] = None,
     threads: Optional[int] = None,
     stats_json: Optional[Path] = None,
 ) -> Dict:
-    """Run native `mre_consensus` on replicate Newick trees and return its JSON stats."""
-    binary = mre_bin or ToolPaths.discover().mre_consensus
+    """Run native `supermre` on replicate Newick trees and return its JSON stats."""
+    binary = supermre_bin or ToolPaths.discover().supermre
     if binary is None or not binary.is_file():
         raise FileNotFoundError(
-            "mre_consensus binary not found. Build it with `make` in the SuperPhylo root "
-            "or set SUPERPHYLO_MRE_CONSENSUS."
+            "supermre binary not found. Build it with `make` in the SuperPhylo root "
+            "or set SUPERPHYLO_SUPERMRE."
         )
     out_nwk.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()

@@ -1,5 +1,6 @@
-// g++ -O3 -std=c++17 -fopenmp mre_consensus.cpp -o mre_consensus
-// mre_consensus out.nwk tree1.nwk [tree2.nwk ...]
+// SuperMRE: Landmark-guided Tree-Median Extended Majority-Rule Consensus
+// g++ -O3 -std=c++17 -fopenmp supermre.cpp -o supermre
+// supermre out.nwk tree1.nwk [tree2.nwk ...]
 #include <algorithm>
 #include <charconv>
 #include <chrono>
