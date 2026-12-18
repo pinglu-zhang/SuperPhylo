@@ -1,4 +1,4 @@
-"""Unified command-line interface for SuperPhylo (run, supermre, analyze, check)."""
+"""Unified command-line interface for SuperPhylo (run, analyze, check)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from .analysis.rogue import summarize_ensemble_splits
 from .analysis.taxonomy import evaluate_monophyly
 from .analysis.topology import inspect_tree
 from .config import PRESETS, RunConfig, ToolPaths
-from .consensus import build_consensus, refit_branch_lengths
 from .pipeline import run_pipeline
 from .runner import write_json_atomic
 
@@ -109,21 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--keep-work", action="store_true", help="Keep uncompressed intermediate alignments")
     p_run.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
 
-    # 2. supermre
-    p_mre = sub.add_parser(
-        "supermre",
-        aliases=["SuperMRE"],
-        help="Merge replicate Newick trees into a strictly binary SuperMRE consensus tree",
-    )
-    p_mre.add_argument("-o", "--output", type=Path, required=True, help="Output consensus Newick file")
-    p_mre.add_argument("-t", "--threads", type=int, default=None, help="OpenMP threads for supermre")
-    p_mre.add_argument("--msa", type=Path, default=None, help="Optional MSA for ML branch-length refitting")
-    p_mre.add_argument("--refit", action="store_true", help="Refit ML branch lengths on consensus (requires --msa)")
-    p_mre.add_argument("--engine", choices=["superfasttree", "veryfasttree"], default="superfasttree")
-    p_mre.add_argument("--stats", type=Path, default=None, help="Optional JSON path for SuperMRE summary stats")
-    p_mre.add_argument("trees", nargs="+", help="Input Newick tree files (or @trees.list)")
-
-    # 3. analyze
+    # 2. analyze
     p_ana = sub.add_parser(
         "analyze",
         help="Downstream phylogenetic analysis (auto-triggered by --replicates, --tax, --truth)",
@@ -136,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ana.add_argument("--deep-cut", type=int, default=250, help="Mid/deep split-size boundary for --truth eval")
     p_ana.add_argument("-o", "--output", type=Path, default=None, help="Optional output directory for reports")
 
-    # 4. check
+    # 3. check
     sub.add_parser("check", help="Inspect SuperMUSCLE, SuperFastTree, SuperMRE, GPU/CUDA, and CPU readiness")
 
     return ap
@@ -147,27 +132,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "check":
         print(json.dumps(_detect_environment(), indent=2))
-        return 0
-
-    if args.command in ("supermre", "SuperMRE"):
-        tree_paths = _expand_tree_args(args.trees)
-        meta = build_consensus(tree_paths, args.output, threads=args.threads, stats_json=args.stats)
-        if args.refit:
-            if args.msa is None:
-                raise SystemExit("--refit requires --msa <trimmed.afa>")
-            tools = ToolPaths.discover()
-            tree_bin = tools.superfasttree if args.engine == "superfasttree" else tools.veryfasttree
-            if tree_bin is None:
-                raise FileNotFoundError(f"Tree engine '{args.engine}' not found for --refit.")
-            refit_out = args.output.with_suffix(".mllen.nwk")
-            meta["refit"] = refit_branch_lengths(
-                args.output,
-                args.msa,
-                refit_out,
-                tree_bin=tree_bin,
-                threads=args.threads or (os.cpu_count() or 1),
-            )
-        print(json.dumps(meta, indent=2))
         return 0
 
     if args.command == "analyze":

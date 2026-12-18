@@ -79,9 +79,6 @@ class SuperPhyloSmokeTest(unittest.TestCase):
         args_msa = parser.parse_args(["run", "--msa", "msa_dir", "-o", "out_dir", "--until", "supermre"])
         self.assertEqual(args_msa.until, "supermre")
 
-        args_mre = parser.parse_args(["supermre", "-o", "cons.nwk", "t1.nwk", "t2.nwk"])
-        self.assertEqual(args_mre.command, "supermre")
-
         args_ana = parser.parse_args(["analyze", "--tree", "cons.nwk", "--truth", "true.nwk", "--tax", "tax.tsv"])
         self.assertEqual(args_ana.command, "analyze")
 

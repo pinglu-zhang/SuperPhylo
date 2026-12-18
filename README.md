@@ -47,9 +47,9 @@ pip install -e .
 superphylo check
 ```
 
-### 3. CLI Subcommands (4 Core Commands)
+### 3. CLI Usage
 
-For single-run alignment or single-tree inference, invoke `supermuscle` and `superFastTree` directly (all native flags preserved). Use `superphylo` for perturbation-ensemble workflows, `SuperMRE` consensus, and downstream analysis:
+Invoke the three native engines directly for standalone single-step tasks (`supermuscle`, `superFastTree`, `supermre`), and use `superphylo` (3 core subcommands: `run`, `analyze`, `check`) for end-to-end ensemble workflows and downstream analysis:
 
 ```bash
 # 1. End-to-end SuperPhylo workflow (FASTA -> SuperMUSCLE -> Trim -> SuperFastTree -> SuperMRE -> Report)
@@ -57,9 +57,8 @@ superphylo run -i seqs.fa -o out_dir
 superphylo run -i seqs.fa -o out_dir --preset accurate --tax taxonomy.tsv
 superphylo run --msa msa_dir/ -o out_dir --gpus 0,1,2
 
-# 2. Standalone SuperMRE consensus (works on replicate Newick trees from any tree builder)
-superphylo supermre -o consensus.nwk trees/*.nwk
-superphylo supermre -o consensus.nwk --msa trimmed.afa --refit trees/*.nwk
+# 2. Standalone SuperMRE consensus (direct native C++17 binary)
+supermre consensus.nwk trees/*.nwk
 
 # 3. Downstream phylogenetic & ensemble analysis (auto-triggered by inputs)
 superphylo analyze --tree superphylo.nwk --replicates work/trees/*.nwk --tax tax.tsv -o analysis_dir
