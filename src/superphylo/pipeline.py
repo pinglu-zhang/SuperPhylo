@@ -1,11 +1,15 @@
-"""End-to-end SuperPhylo workflow orchestrator (QC -> MSA -> Trim -> Tree -> Consensus -> Analysis)."""
+"""End-to-end SuperPhylo workflow orchestrator (QC -> MSA -> Trim -> Tree -> SuperMRE -> Analysis)."""
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
+from .analysis.rogue import summarize_ensemble_splits
+from .analysis.taxonomy import evaluate_monophyly
+from .analysis.topology import inspect_tree
 from .config import RunConfig, stratified_replicates
 from .consensus import build_consensus, refit_branch_lengths
 from .msa import run_msa_ensemble
@@ -15,18 +19,31 @@ from .tree import run_tree_ensemble
 from .trim import run_msa_trimming
 
 
+def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
+    files: List[Path] = []
+    for p in inputs:
+        if p.is_dir():
+            files.extend(sorted(x for x in p.iterdir() if x.is_file() and x.suffix in (".afa", ".fa", ".fasta", ".zst")))
+        else:
+            files.append(p)
+    return files
+
+
 def run_pipeline(cfg: RunConfig) -> Dict:
-    """Execute the full six-stage SuperPhylo workflow."""
+    """Execute the SuperPhylo workflow from FASTA or existing MSA(s)."""
     out = cfg.output_dir
-    out.mkdir(parents=True, exist_ok=True)
+    work = out / "work"
+    work.mkdir(parents=True, exist_ok=True)
     reps = stratified_replicates(cfg.replicates)
 
     write_json_atomic(
-        out / "run_config.json",
+        work / "run_config.json",
         {
-            "input_fasta": str(cfg.input_fasta),
+            "input_fasta": str(cfg.input_fasta) if cfg.input_fasta else None,
+            "msa_inputs": [str(p) for p in cfg.msa_inputs] if cfg.msa_inputs else None,
             "output_dir": str(cfg.output_dir),
             "replicates": [asdict(r) for r in reps],
+            "until": cfg.until,
             "msa_mode": cfg.msa_mode,
             "max_gap_fraction": cfg.max_gap_fraction,
             "tree_engine": cfg.tree_engine,
@@ -34,46 +51,69 @@ def run_pipeline(cfg: RunConfig) -> Dict:
             "tree_gamma": cfg.tree_gamma,
             "double_precision": cfg.double_precision,
             "tree_ext": cfg.tree_ext,
+            "gpus": cfg.gpus,
             "threads": cfg.threads,
             "workers": cfg.workers,
             "tools": cfg.tools.as_dict(),
         },
     )
 
-    qc_summary = run_input_qc(cfg.input_fasta, out / "qc")
-    msa_files = run_msa_ensemble(cfg.input_fasta, out / "msa" / "raw", reps, cfg)
-    trimmed_files = run_msa_trimming(msa_files, out / "msa" / "trimmed", cfg)
-    tree_files = run_tree_ensemble(trimmed_files, out / "trees" / "replicates", cfg)
+    summary: Dict = {}
+    if cfg.msa_inputs:
+        trimmed_files = _resolve_msa_inputs(cfg.msa_inputs)
+    else:
+        assert cfg.input_fasta is not None
+        summary["qc"] = run_input_qc(cfg.input_fasta, work / "qc")
+        if cfg.until == "qc":
+            return summary
+        msa_files = run_msa_ensemble(cfg.input_fasta, work / "msa" / "raw", reps, cfg)
+        if cfg.until == "align":
+            summary["msa_files"] = [str(p) for p in msa_files]
+            return summary
+        trimmed_files = run_msa_trimming(msa_files, work / "msa" / "trimmed", cfg)
+        if cfg.until == "trim":
+            summary["trimmed_files"] = [str(p) for p in trimmed_files]
+            return summary
 
-    consensus_nwk = out / "trees" / "consensus_topo.nwk"
-    cons_stats = build_consensus(
+    tree_files = run_tree_ensemble(trimmed_files, work / "trees", cfg)
+    if cfg.until == "tree":
+        summary["tree_files"] = [str(p) for p in tree_files]
+        return summary
+
+    consensus_nwk = out / "superphylo.nwk"
+    summary["supermre"] = build_consensus(
         tree_files,
         consensus_nwk,
         supermre_bin=cfg.tools.supermre,
         threads=cfg.threads,
-        stats_json=out / "trees" / "consensus_stats.json",
+        stats_json=work / "supermre_stats.json",
     )
 
-    refit_meta = None
     if cfg.refit_branch_lengths:
         tree_bin = cfg.tools.superfasttree if cfg.tree_engine == "superfasttree" else cfg.tools.veryfasttree
         if tree_bin is None:
             raise FileNotFoundError(f"Tree binary for engine '{cfg.tree_engine}' not found.")
-        refit_meta = refit_branch_lengths(
+        refit_nwk = work / "consensus_mllen.nwk"
+        summary["refit"] = refit_branch_lengths(
             consensus_nwk,
             trimmed_files[0],
-            out / "trees" / "consensus_mllen.nwk",
+            refit_nwk,
             tree_bin=tree_bin,
             model=cfg.tree_model,
             gamma=cfg.tree_gamma,
             double_precision=cfg.double_precision,
             threads=cfg.threads,
-            ext=cfg.tree_ext,
+            ext=None if cfg.tree_ext == "AUTO" else cfg.tree_ext,
         )
+        shutil.copyfile(refit_nwk, consensus_nwk)
 
-    return {
-        "qc": qc_summary,
-        "consensus": cons_stats,
-        "consensus_nwk": str(consensus_nwk),
-        "refit": refit_meta,
-    }
+    summary["output_tree"] = str(consensus_nwk)
+    if cfg.until == "supermre":
+        return summary
+
+    summary["topology"] = inspect_tree(consensus_nwk)
+    summary["ensemble"] = summarize_ensemble_splits(tree_files)
+    if cfg.taxonomy_path is not None:
+        summary["taxonomy"] = evaluate_monophyly(consensus_nwk, cfg.taxonomy_path)
+    write_json_atomic(out / "summary.json", summary)
+    return summary

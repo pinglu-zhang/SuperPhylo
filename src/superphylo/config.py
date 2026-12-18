@@ -11,6 +11,12 @@ from typing import Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+PRESETS = {
+    "fast": {"replicates": 9, "refit_branch_lengths": False},
+    "balanced": {"replicates": 13, "refit_branch_lengths": False},
+    "accurate": {"replicates": 25, "refit_branch_lengths": True},
+}
+
 
 @dataclass(frozen=True)
 class ReplicateSpec:
@@ -98,18 +104,23 @@ class ToolPaths:
 
 @dataclass
 class RunConfig:
-    input_fasta: Path
     output_dir: Path
-    replicates: int = 25
+    input_fasta: Optional[Path] = None
+    msa_inputs: Optional[List[Path]] = None
+    replicates: int = 13
+    until: str = "analyze"
     msa_mode: str = "super5"
     max_gap_fraction: float = 0.90
     tree_engine: str = "superfasttree"
     tree_model: str = "lg"
     tree_gamma: bool = True
     double_precision: bool = True
-    tree_ext: str = "CUDA"
+    tree_ext: str = "AUTO"
+    gpus: Optional[str] = None
     threads: int = 16
     workers: int = 1
     refit_branch_lengths: bool = False
     taxonomy_path: Optional[Path] = None
+    keep_work: bool = False
+    force: bool = False
     tools: ToolPaths = field(default_factory=ToolPaths.discover)

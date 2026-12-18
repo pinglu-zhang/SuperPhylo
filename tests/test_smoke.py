@@ -9,6 +9,7 @@ from pathlib import Path
 from superphylo.analysis.benchmark import evaluate_against_reference
 from superphylo.analysis.taxonomy import evaluate_monophyly
 from superphylo.analysis.topology import inspect_tree, normalized_rf
+from superphylo.cli import build_parser, main as cli_main
 from superphylo.config import ToolPaths, stratified_replicates
 from superphylo.consensus import build_consensus
 from superphylo.qc import run_input_qc
@@ -68,6 +69,23 @@ class SuperPhyloSmokeTest(unittest.TestCase):
             self.assertEqual(meta["n_leaves"], 5)
             self.assertEqual(meta["mre_splits"], 2)
             self.assertAlmostEqual(normalized_rf(out_nwk, t1), 0.0)
+
+    def test_cli_contract(self) -> None:
+        parser = build_parser()
+        args_run = parser.parse_args(["run", "-i", "seqs.fa", "-o", "out_dir", "--preset", "accurate"])
+        self.assertEqual(args_run.command, "run")
+        self.assertEqual(args_run.preset, "accurate")
+
+        args_msa = parser.parse_args(["run", "--msa", "msa_dir", "-o", "out_dir", "--until", "supermre"])
+        self.assertEqual(args_msa.until, "supermre")
+
+        args_mre = parser.parse_args(["supermre", "-o", "cons.nwk", "t1.nwk", "t2.nwk"])
+        self.assertEqual(args_mre.command, "supermre")
+
+        args_ana = parser.parse_args(["analyze", "--tree", "cons.nwk", "--truth", "true.nwk", "--tax", "tax.tsv"])
+        self.assertEqual(args_ana.command, "analyze")
+
+        self.assertEqual(cli_main(["check"]), 0)
 
 
 if __name__ == "__main__":

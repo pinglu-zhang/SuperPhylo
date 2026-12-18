@@ -66,22 +66,18 @@
 
 ```text
 <out_dir>/
-├── run_config.json            # Resolved binaries, versions, flags, replicate spec
-├── qc/
-│   └── input_qc.json          # Sequence counts, length stats, alphabet, ID checks
-├── msa/
-│   ├── raw/                   # Replicate MSAs (.afa.zst)
-│   └── trimmed/               # Trimmed MSAs (e.g. gap90/*.afa.zst)
-├── trees/
-│   ├── replicates/            # Individual replicate ML trees (<rep>.nwk + logs + telemetry)
-│   ├── consensus_topo.nwk     # Strictly binary SuperMRE consensus topology
-│   ├── consensus_mllen.nwk    # Consensus tree with ML refitted branch lengths (optional)
-│   └── consensus_stats.json   # MRC/MRE split counts, projection rounds, elapsed_s
-└── analysis/
-    ├── ensemble_summary.json  # Pairwise RF, replicate stability, consensus summary
-    ├── rogue_taxa.tsv         # Per-taxon instability ranking
-    ├── convergence.tsv        # Topology stability vs replicate count K
-    └── taxonomy_monophyly.tsv # Clade monophyly & single-edge F1 (when --taxonomy given)
+├── superphylo.nwk             # Final strictly binary SuperMRE tree (with optional ML branch lengths)
+├── summary.json               # Machine-readable QC, topology, ensemble, and taxonomy summary
+├── summary.html               # Single-page visual summary report (planned)
+├── itol/                      # iTOL annotation overlays (planned)
+├── analysis/                  # Per-taxon rogue scores, K-convergence, monophyly tables
+└── work/
+    ├── run_config.json        # Resolved binaries, versions, flags, replicate spec
+    ├── qc/input_qc.json       # Sequence counts, length stats, alphabet, ID checks
+    ├── msa/raw/               # Replicate MSAs (.afa.zst)
+    ├── msa/trimmed/           # Trimmed MSAs (e.g. gap90/*.afa.zst)
+    ├── trees/                 # Individual replicate ML trees (<rep>.nwk + checkpoints)
+    └── supermre_stats.json    # MRC/MRE split counts, projection rounds, elapsed_s
 ```
 
 ---

@@ -22,7 +22,7 @@ FASTA Input
    ├─► 2. msa       : SuperMUSCLE stratified perturbation ensemble (K=13/25 replicates) + MaxCC ranking
    ├─► 3. trim      : Streaming MSA column trimming (e.g. gap90) & alignment stats
    ├─► 4. tree      : SuperFastTree (CUDA/CPU) or VeryFastTree parallel replicate inference
-   ├─► 5. consensus : Native C++17 SuperMRE consensus + ML branch-length refit + support annotation
+   ├─► 5. supermre  : Native C++17 SuperMRE consensus + ML branch-length refit + support annotation
    └─► 6. analyze   : Rogue-taxon diagnostics, K-convergence, taxonomic monophyly, benchmark scoring & reports
 ```
 
@@ -44,23 +44,29 @@ This compiles `bin/supermre` (C++17 + OpenMP, zero external dependencies).
 
 ```bash
 pip install -e .
-superphylo doctor
+superphylo check
 ```
 
-### 3. CLI Subcommands
+### 3. CLI Subcommands (4 Core Commands)
+
+For single-run alignment or single-tree inference, invoke `supermuscle` and `superFastTree` directly (all native flags preserved). Use `superphylo` for perturbation-ensemble workflows, `SuperMRE` consensus, and downstream analysis:
 
 ```bash
-# Run full end-to-end SuperPhylo pipeline
-superphylo run -i seqs.fa -o out_dir --replicates 25 --tree-engine superfasttree
+# 1. End-to-end SuperPhylo workflow (FASTA -> SuperMUSCLE -> Trim -> SuperFastTree -> SuperMRE -> Report)
+superphylo run -i seqs.fa -o out_dir
+superphylo run -i seqs.fa -o out_dir --preset accurate --tax taxonomy.tsv
+superphylo run --msa msa_dir/ -o out_dir --gpus 0,1,2
 
-# Run individual stages
-superphylo qc -i seqs.fa -o out_dir/qc
-superphylo msa -i seqs.fa -o out_dir/msa --replicates 25
-superphylo trim -i out_dir/msa -o out_dir/trimmed --max-gap 0.90
-superphylo tree -i out_dir/trimmed -o out_dir/trees --engine superfasttree
-superphylo consensus -o consensus.nwk out_dir/trees/*.nwk
-superphylo analyze --consensus consensus.nwk --replicates out_dir/trees/*.nwk --taxonomy tax.tsv -o out_dir/analysis
-superphylo eval --pred consensus.nwk --truth true_tree.nwk --taxonomy tax.tsv
+# 2. Standalone SuperMRE consensus (works on replicate Newick trees from any tree builder)
+superphylo supermre -o consensus.nwk trees/*.nwk
+superphylo supermre -o consensus.nwk --msa trimmed.afa --refit trees/*.nwk
+
+# 3. Downstream phylogenetic & ensemble analysis (auto-triggered by inputs)
+superphylo analyze --tree superphylo.nwk --replicates work/trees/*.nwk --tax tax.tsv -o analysis_dir
+superphylo analyze --tree pred.nwk --truth true_tree.nwk --tax tax.tsv -o eval_dir
+
+# 4. Environment & hardware preflight check
+superphylo check
 ```
 
 ## Repository Structure
