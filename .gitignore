@@ -1,0 +1,25 @@
+# Compiled binaries & build artifacts
+bin/
+build/
+*.exe
+*.o
+*.out
+*.so
+
+# Python packaging & caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# Run outputs & temporary phylogenetic data
+runs/
+*.nwk
+*.afa
+*.afa.zst
+*.fa
+*.fasta
+*.tmp
+*.log

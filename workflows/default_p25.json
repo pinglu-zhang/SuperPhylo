@@ -1,0 +1,43 @@
+{
+  "name": "stratified_p25",
+  "description": "Standard 25-replicate stratified SuperMUSCLE perturbation ensemble",
+  "replicates": [
+    {"name": "none_0", "perm": "none", "perturb": 0},
+    {"name": "none_1", "perm": "none", "perturb": 1},
+    {"name": "none_2", "perm": "none", "perturb": 2},
+    {"name": "none_3", "perm": "none", "perturb": 3},
+    {"name": "none_4", "perm": "none", "perturb": 4},
+    {"name": "none_5", "perm": "none", "perturb": 5},
+    {"name": "none_6", "perm": "none", "perturb": 6},
+    {"name": "abc_1",  "perm": "abc",  "perturb": 1},
+    {"name": "abc_2",  "perm": "abc",  "perturb": 2},
+    {"name": "abc_3",  "perm": "abc",  "perturb": 3},
+    {"name": "abc_4",  "perm": "abc",  "perturb": 4},
+    {"name": "abc_5",  "perm": "abc",  "perturb": 5},
+    {"name": "abc_6",  "perm": "abc",  "perturb": 6},
+    {"name": "acb_1",  "perm": "acb",  "perturb": 1},
+    {"name": "acb_2",  "perm": "acb",  "perturb": 2},
+    {"name": "acb_3",  "perm": "acb",  "perturb": 3},
+    {"name": "acb_4",  "perm": "acb",  "perturb": 4},
+    {"name": "acb_5",  "perm": "acb",  "perturb": 5},
+    {"name": "acb_6",  "perm": "acb",  "perturb": 6},
+    {"name": "bca_1",  "perm": "bca",  "perturb": 1},
+    {"name": "bca_2",  "perm": "bca",  "perturb": 2},
+    {"name": "bca_3",  "perm": "bca",  "perturb": 3},
+    {"name": "bca_4",  "perm": "bca",  "perturb": 4},
+    {"name": "bca_5",  "perm": "bca",  "perturb": 5},
+    {"name": "bca_6",  "perm": "bca",  "perturb": 6}
+  ],
+  "trim": {
+    "max_gap_fraction": 0.90
+  },
+  "tree": {
+    "engine": "superfasttree",
+    "model": "lg",
+    "gamma": true,
+    "double_precision": true
+  },
+  "consensus": {
+    "refit_branch_lengths": false
+  }
+}
