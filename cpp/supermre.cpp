@@ -1,18 +1,23 @@
 // SuperMRE: Landmark-guided Tree-Median Extended Majority-Rule Consensus
 // g++ -O3 -std=c++17 -fopenmp supermre.cpp -o supermre
-// supermre out.nwk tree1.nwk [tree2.nwk ...]
+// supermre [options] out.nwk tree1.nwk [tree2.nwk ...]
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace std;
 
@@ -40,25 +45,37 @@ struct Tree {
 struct Newick {
     string data;
     size_t pos = 0;
+    string source_path;
 
-    explicit Newick(const char *path) {
+    explicit Newick(const char *path) : source_path(path ? path : "") {
         ifstream file(path, ios::binary | ios::ate);
-        data.resize(file.tellg());
+        if (!file) {
+            throw runtime_error("Failed to open Newick file: " + source_path);
+        }
+        auto sz = file.tellg();
+        if (sz <= 0) {
+            throw runtime_error("Empty or unreadable Newick file: " + source_path);
+        }
+        data.resize((size_t)sz);
         file.seekg(0);
-        file.read(data.data(), data.size());
+        if (!file.read(data.data(), (streamsize)data.size())) {
+            throw runtime_error("Failed to read Newick file: " + source_path);
+        }
     }
 
     char peek() {
-        while (true) {
-            while ((unsigned char)data[pos] <= ' ') ++pos;
+        while (pos < data.size()) {
+            while (pos < data.size() && (unsigned char)data[pos] <= ' ') ++pos;
+            if (pos >= data.size()) return '\0';
             if (data[pos] != '[') return data[pos];
             int depth = 1;
-            while (depth) {
+            while (depth && pos + 1 < data.size()) {
                 char c = data[++pos];
                 depth += (c == '[') - (c == ']');
             }
-            ++pos;
+            if (pos < data.size()) ++pos;
         }
+        return '\0';
     }
 
     string label() {
@@ -66,16 +83,17 @@ struct Newick {
         if (c == '\'' || c == '"') {
             string name;
             ++pos;
-            while (true) {
+            while (pos < data.size()) {
                 char a = data[pos++];
-                if (a == c && data[pos] != c) return name;
+                if (a == c && (pos >= data.size() || data[pos] != c)) return name;
                 if (a == c) ++pos;
                 name += a;
             }
+            return name;
         }
         size_t begin = pos;
-        while (data[pos] != ':' && data[pos] != ',' && data[pos] != ')' &&
-               data[pos] != ';' && data[pos] != '[') ++pos;
+        while (pos < data.size() && data[pos] != ':' && data[pos] != ',' &&
+               data[pos] != ')' && data[pos] != ';' && data[pos] != '[') ++pos;
         size_t end = pos;
         while (end > begin && (unsigned char)data[end-1] <= ' ') --end;
         return data.substr(begin, end - begin);
@@ -98,7 +116,7 @@ struct Newick {
         while (true) {
             char c = peek();
             if (c == ',') { ++pos; continue; }
-            if (c == ';') break;
+            if (c == ';' || c == '\0') break;
             if (c == '(') {
                 stack.push_back((int)graph.size());
                 graph.emplace_back();
@@ -109,6 +127,9 @@ struct Newick {
             double support = -1, length = -1;
             if (c == ')') {
                 ++pos;
+                if (stack.empty()) {
+                    throw runtime_error("Malformed Newick (unmatched ')'): " + source_path);
+                }
                 u = stack.back();
                 stack.pop_back();
                 string s = label();
@@ -122,10 +143,12 @@ struct Newick {
             if (peek() == ':') {
                 ++pos;
                 peek();
-                const char *a = data.data() + pos;
-                auto end = from_chars(a + (*a == '+'), data.data()+data.size(), length);
-                pos = end.ptr - data.data();
-                length = max(0.,length);
+                if (pos < data.size()) {
+                    const char *a = data.data() + pos;
+                    auto end = from_chars(a + (*a == '+'), data.data()+data.size(), length);
+                    pos = (size_t)(end.ptr - data.data());
+                    length = max(0.,length);
+                }
             }
             if (!stack.empty()) {
                 int p = stack.back();
@@ -135,17 +158,30 @@ struct Newick {
         }
 
         int n = (int)tips.size();
+        if (n < 4) {
+            throw runtime_error("Tree has fewer than 4 leaves (" + to_string(n) + "): " + source_path);
+        }
         if (first) {
             taxa.names = names;
             sort(taxa.names.begin(), taxa.names.end());
             taxa.id.reserve(n * 2);
             for (int i = 0; i < n; ++i) taxa.id.emplace(taxa.names[i], i);
+            if ((int)taxa.id.size() != n) {
+                throw runtime_error("Duplicate leaf labels detected in tree: " + source_path);
+            }
+        } else if (n != (int)taxa.names.size()) {
+            throw runtime_error("Leaf count mismatch in " + source_path + ": expected " +
+                                to_string(taxa.names.size()) + ", got " + to_string(n));
         }
         const auto &id = taxa.id;
         vector<int> index(graph.size(), -2);
         int anchor = 0;
         for (int i = 0; i < n; ++i) {
-            index[tips[i]] = id.find(names[i])->second;
+            auto it = id.find(names[i]);
+            if (it == id.end()) {
+                throw runtime_error("Unknown leaf label '" + names[i] + "' in tree: " + source_path);
+            }
+            index[tips[i]] = it->second;
             if (index[tips[i]] == 0) anchor = tips[i];
         }
         // Strip unary wrappers above the actual root. The parent edge
@@ -262,26 +298,28 @@ struct Counts {
 // A resolution of a multifurcation only changes the parents of its children.
 struct Consensus {
     int n;
-    vector<int> parent, size;
+    vector<int> parent, size, proj_count;
     vector<Key> key;
 
-    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), key(n+1) {
+    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), proj_count(n+1, 0), key(n+1) {
         parent[0] = -1;
         parent[n] = 0;
         size[n] = n-1;
         for (int i = 0; i < n; ++i) key[i] = tag(i);
     }
 
-    int add(int p, int leaves, Key k) {
+    int add(int p, int leaves, Key k, int pcnt = 0) {
         parent.push_back(p);
         size.push_back(leaves);
+        proj_count.push_back(pcnt);
         key.push_back(k);
         return (int)parent.size()-1;
     }
 
     vector<vector<int>> children() const {
         vector<vector<int>> ch(parent.size());
-        for (int i = 1; i < (int)parent.size(); ++i) ch[parent[i]].push_back(i);
+        for (int i = 1; i < (int)parent.size(); ++i)
+            if (parent[i] >= 0) ch[parent[i]].push_back(i);
         for (int u = n; u < (int)parent.size(); ++u) {
             sort(ch[u].begin(), ch[u].end(), [&](int a, int b) {
                 return key[a].a != key[b].a ? key[a].a < key[b].a : key[a].b < key[b].b;
@@ -846,9 +884,9 @@ static vector<Sample> polish(vector<Sample> &profile, const vector<int> &anchors
 // painted node, whose marked children can then be joined in any order.
 struct Refinement {
     int d;
-    vector<int> parent, degree, marks, touched;
+    vector<int> parent, support, degree, marks, touched;
 
-    explicit Refinement(int d) : d(d), parent(d+1,d), degree(2*d), marks(2*d) {
+    explicit Refinement(int d) : d(d), parent(d+1,d), support(d+1,0), degree(2*d), marks(2*d) {
         degree[d] = d-1;
     }
 
@@ -869,6 +907,7 @@ struct Refinement {
         if (p >= 0 && marks[p] > 1) {
             int v = (int)parent.size();
             parent.push_back(p);
+            support.push_back(e.count);
             degree[v] = marks[p];
             degree[p] -= marks[p]-1;
             for (int i = e.l; i < e.r; ++i) {
@@ -889,19 +928,24 @@ struct Refinement {
             int v = (int)parent.size();
             parent[row[i]] = parent[row[i+1]] = v;
             parent.push_back(d);
+            support.push_back(0);
             row.push_back(v);
         }
     }
 };
 
-static vector<int> resolve(vector<Sample> &profile, const vector<Key> &blocks,
-                           const vector<int> &mass, const Counts &counts) {
+struct Resolution {
+    vector<int> parent, support;
+};
+
+static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
+                          const vector<int> &mass, const Counts &counts) {
     int d = (int)blocks.size(), r = (int)profile.size();
     Refinement tree(d);
     auto votes = candidates(profile,blocks,counts);
     if (votes.empty()) {
         tree.star();
-        return move(tree.parent);
+        return {move(tree.parent), move(tree.support)};
     }
     auto anchors = landmarks(mass,votes,profile);
     if (!anchors.empty()) {
@@ -924,15 +968,17 @@ static vector<int> resolve(vector<Sample> &profile, const vector<Key> &blocks,
         tree.offer(e,profile[e.tree]);
         if ((int)tree.parent.size() == 2*d-2) break;
     }
-    return move(tree.parent);
+    return {move(tree.parent), move(tree.support)};
 }
 
-static void install(Consensus &c, int u, const vector<int> &ch, const vector<int> &p) {
+static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res) {
+    const auto &p = res.parent;
+    const auto &sup = res.support;
     int d = (int)ch.size()+1, m = (int)p.size();
     vector<int> id(m), children(m);
     copy(ch.begin(),ch.end(),id.begin()+1);
     id[d] = u;
-    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{});
+    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{},sup[i]);
     for (int i = 1; i < m; ++i) if (i != d) {
         c.parent[id[i]] = id[p[i]];
         ++children[p[i]];
@@ -972,7 +1018,7 @@ static void refine(Consensus &c, const vector<Index> &index, const Counts &count
             for (int v : layout.ch[u]) place(v,false);
         }
     }
-    vector<vector<int>> solutions(m);
+    vector<Resolution> solutions(m);
     #pragma omp parallel for schedule(dynamic)
     for (int i = 0; i < m; ++i) {
         int u = layout.polytomies[i], d = offset[i+1]-offset[i];
@@ -990,6 +1036,57 @@ static void refine(Consensus &c, const vector<Index> &index, const Counts &count
     for (int i = 0; i < m; ++i) {
         int u = layout.polytomies[i];
         install(c,u,layout.ch[u],solutions[i]);
+    }
+}
+
+// Collapse splits that fail both raw exact replication (count <= collapse_exact)
+// and landmark-polished projection consensus (proj_count / r < collapse_proj).
+static int collapse_unsupported(Consensus &c, Counts &counts, int r,
+                                int collapse_exact, double collapse_proj,
+                                vector<char> &dropped_mask) {
+    int m = (int)c.parent.size();
+    dropped_mask.assign(m, 0);
+    if (r < 3 || collapse_exact < 0 || collapse_proj <= 0.0) return 0;
+    int dropped = 0;
+    for (int u = c.n + 1; u < m; ++u) {
+        double proj_frac = (double)c.proj_count[u] / (double)r;
+        if (counts[c.key[u]].count <= collapse_exact && proj_frac + 1e-12 < collapse_proj) {
+            dropped_mask[u] = 1;
+            ++dropped;
+        }
+    }
+    if (!dropped) return 0;
+    for (int u = 1; u < m; ++u) {
+        if (u == c.n || dropped_mask[u]) continue;
+        int p = c.parent[u];
+        while (p > c.n && dropped_mask[p]) p = c.parent[p];
+        c.parent[u] = p;
+    }
+    for (int u = c.n + 1; u < m; ++u) {
+        if (dropped_mask[u]) c.parent[u] = -1;
+    }
+    return dropped;
+}
+
+static void write_edge_table(const char *path, const Consensus &c, Counts &counts,
+                             int r, const vector<char> &dropped_mask) {
+    ofstream out(path, ios::binary);
+    if (!out) {
+        throw runtime_error(string("Failed to open edge table for writing: ") + path);
+    }
+    out << "edge_id\tclade_size\trel_depth\tdepth_tier\texact_count\texact_ebc\tproj_count\tproj_ebc\tcollapsed\n";
+    int m = (int)c.parent.size();
+    for (int u = c.n + 1; u < m; ++u) {
+        int minor_sz = min(c.size[u], c.n - c.size[u]);
+        double rel = (double)minor_sz / (double)c.n;
+        const char *tier = rel >= 0.05 ? "deep" : (rel >= 0.01 ? "mid" : "shallow");
+        int ex = counts[c.key[u]].count;
+        int pj = c.proj_count[u];
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%d\t%d\t%.6f\t%s\t%d\t%.6f\t%d\t%.6f\t%d\n",
+                 u - c.n, minor_sz, rel, tier, ex, (double)ex / r, pj, (double)pj / r,
+                 dropped_mask[u] ? 1 : 0);
+        out << buf;
     }
 }
 
@@ -1014,6 +1111,9 @@ static void write_tree(const char *path, const Taxa &taxa, const Consensus &c,
         support[i] = buf;
     }
     ofstream out(path, ios::binary);
+    if (!out) {
+        throw runtime_error(string("Failed to open output Newick file: ") + path);
+    }
     vector<pair<int,int>> stack{{c.n,0}};
     while (!stack.empty()) {
         auto &[u,i] = stack.back();
@@ -1033,38 +1133,161 @@ static void write_tree(const char *path, const Taxa &taxa, const Consensus &c,
     out << ";\n";
 }
 
+static void append_tree_list(const string &list_path, vector<string> &paths) {
+    ifstream f(list_path);
+    if (!f) {
+        throw runtime_error("Failed to open tree list file: " + list_path);
+    }
+    string line;
+    while (getline(f, line)) {
+        size_t a = line.find_first_not_of(" \t\r\n");
+        if (a == string::npos || line[a] == '#') continue;
+        size_t b = line.find_last_not_of(" \t\r\n");
+        paths.push_back(line.substr(a, b - a + 1));
+    }
+}
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "SuperMRE v0.2.0 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
+            "Usage: %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
+            "Options:\n"
+            "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default: 0.20; 0 disables)\n"
+            "  --collapse-exact <int>   Max exact replicate count eligible for collapse (default: 1)\n"
+            "  --strict-binary          Disable unsupported split collapse (output strictly binary tree)\n"
+            "  --edge-table <tsv>       Write per-edge consensus EBC/projection statistics TSV\n"
+            "  -l, --list <file>        Read replicate tree paths from file (one path per line)\n"
+            "  -t, --threads <int>      Number of OpenMP threads\n"
+            "  -v, --version            Print version and exit\n"
+            "  -h, --help               Show this help message\n",
+            prog);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s out.nwk tree1.nwk [tree2.nwk ...]\n", argv[0]);
+    bool strict_binary = false;
+    int collapse_exact = 1;
+    double collapse_proj = 0.20;
+    int threads = 0;
+    string edge_table_path;
+    vector<string> list_files;
+    vector<string> positional;
+
+    try {
+        for (int i = 1; i < argc; ++i) {
+            string arg = argv[i];
+            if (arg == "-h" || arg == "--help") {
+                print_usage(argv[0]);
+                return 0;
+            } else if (arg == "-v" || arg == "--version") {
+                printf("supermre 0.2.0\n");
+                return 0;
+            } else if (arg == "--strict-binary") {
+                strict_binary = true;
+            } else if (arg == "--collapse-proj" && i + 1 < argc) {
+                collapse_proj = stod(argv[++i]);
+                if (collapse_proj < 0.0 || collapse_proj > 1.0) {
+                    throw runtime_error("--collapse-proj must be in [0, 1]");
+                }
+            } else if (arg == "--collapse-exact" && i + 1 < argc) {
+                collapse_exact = stoi(argv[++i]);
+            } else if ((arg == "-t" || arg == "--threads") && i + 1 < argc) {
+                threads = stoi(argv[++i]);
+            } else if ((arg == "-l" || arg == "--list") && i + 1 < argc) {
+                list_files.push_back(argv[++i]);
+            } else if (arg == "--edge-table" && i + 1 < argc) {
+                edge_table_path = argv[++i];
+            } else if (arg == "--") {
+                for (++i; i < argc; ++i) positional.push_back(argv[i]);
+                break;
+            } else if (!arg.empty() && arg[0] == '-' && arg.size() > 1) {
+                throw runtime_error("Unknown option: " + arg);
+            } else {
+                positional.push_back(arg);
+            }
+        }
+
+        if (positional.empty()) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        string out_path = positional[0];
+        vector<string> tree_paths;
+        for (size_t i = 1; i < positional.size(); ++i) {
+            if (!positional[i].empty() && positional[i][0] == '@') {
+                append_tree_list(positional[i].substr(1), tree_paths);
+            } else {
+                tree_paths.push_back(positional[i]);
+            }
+        }
+        for (const auto &lf : list_files) append_tree_list(lf, tree_paths);
+
+        if (tree_paths.empty()) {
+            print_usage(argv[0]);
+            return 1;
+        }
+
+#ifdef _OPENMP
+        if (threads > 0) omp_set_num_threads(threads);
+#else
+        (void)threads;
+#endif
+
+        auto start = chrono::steady_clock::now();
+        int r = (int)tree_paths.size();
+        Taxa taxa;
+        vector<Tree> trees(r);
+        trees[0] = Newick(tree_paths[0].c_str()).read(taxa, true);
+        int n = (int)taxa.names.size();
+        string read_error;
+        #pragma omp parallel for schedule(dynamic)
+        for (int j = 1; j < r; ++j) {
+            try {
+                trees[j] = Newick(tree_paths[j].c_str()).read(taxa, false);
+            } catch (const exception &ex) {
+                #pragma omp critical
+                {
+                    if (read_error.empty()) read_error = ex.what();
+                }
+            }
+        }
+        if (!read_error.empty()) {
+            throw runtime_error(read_error);
+        }
+
+        size_t splits = 0;
+        for (const Tree &t : trees) splits += t.size() - n - 1;
+        Counts counts(splits);
+        Consensus c = majority(trees, n, counts);
+        int mrc = (int)c.parent.size() - n - 1;
+        vector<Index> index;
+        if (mrc < n - 3) {
+            index.reserve(r);
+            for (const Tree &t : trees) index.emplace_back(t, n);
+        }
+        int rounds = 0;
+        while ((int)c.parent.size() < 2 * n - 2) {
+            refine(c, index, counts);
+            ++rounds;
+        }
+        vector<char> dropped_mask;
+        int collapsed = strict_binary
+            ? (dropped_mask.assign(c.parent.size(), 0), 0)
+            : collapse_unsupported(c, counts, r, collapse_exact, collapse_proj, dropped_mask);
+        int out_splits = (int)c.parent.size() - n - 1 - collapsed;
+        write_tree(out_path.c_str(), taxa, c, counts, r);
+        if (!edge_table_path.empty()) {
+            write_edge_table(edge_table_path.c_str(), c, counts, r, dropped_mask);
+        }
+        double dt = chrono::duration<double>(chrono::steady_clock::now() - start).count();
+        printf("{\"n_leaves\":%d,\"n_trees\":%d,\"mrc_splits\":%d,\"mre_splits\":%d,"
+               "\"collapsed_splits\":%d,\"strict_binary\":%s,\"collapse_exact\":%d,"
+               "\"collapse_proj\":%.4f,\"projection_rounds\":%d,\"elapsed_s\":%.6f}\n",
+               n, r, mrc, out_splits, collapsed, strict_binary ? "true" : "false",
+               strict_binary ? -1 : collapse_exact, strict_binary ? 0.0 : collapse_proj,
+               rounds, dt);
+        return 0;
+    } catch (const exception &ex) {
+        fprintf(stderr, "[supermre error] %s\n", ex.what());
         return 1;
     }
-    auto start = chrono::steady_clock::now();
-    int r = argc-2;
-    Taxa taxa;
-    vector<Tree> trees(r);
-    trees[0] = Newick(argv[2]).read(taxa,true);
-    int n = (int)taxa.names.size();
-    #pragma omp parallel for
-    for (int j = 1; j < r; ++j) trees[j] = Newick(argv[j+2]).read(taxa,false);
-    size_t splits = 0;
-    for (const Tree &t : trees) splits += t.size()-n-1;
-    Counts counts(splits);
-    Consensus c = majority(trees,n,counts);
-    int mrc = (int)c.parent.size()-n-1;
-    vector<Index> index;
-    if (mrc < n-3) {
-        index.reserve(r);
-        for (const Tree &t : trees) index.emplace_back(t,n);
-    }
-    int rounds = 0;
-    while ((int)c.parent.size() < 2*n-2) {
-        refine(c,index,counts);
-        ++rounds;
-    }
-    write_tree(argv[1],taxa,c,counts,r);
-    double dt = chrono::duration<double>(chrono::steady_clock::now()-start).count();
-    printf("{\"n_leaves\":%d,\"n_trees\":%d,\"mrc_splits\":%d,\"mre_splits\":%d,"
-           "\"projection_rounds\":%d,\"elapsed_s\":%.6f}\n",
-           n,r,mrc,(int)c.parent.size()-n-1,rounds,dt);
-    return 0;
 }

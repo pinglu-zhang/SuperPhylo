@@ -1,62 +1,183 @@
-"""Stage 3: MSA gap-column filtering / trimming (`gap90` default)."""
+"""Stage 3: Streaming O(ncols)-RAM MSA gap-column trimming (`gap90` default)."""
 
 from __future__ import annotations
 
+import json
+import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 from .config import RunConfig
+from .runner import open_text_stream, run_command, stage_uncompressed_file, write_json_atomic
 
 
-def trim_alignment_gap(in_afa: Path, out_afa: Path, max_gap_fraction: float = 0.90) -> int:
-    """Filter alignment columns whose gap fraction exceeds `max_gap_fraction`."""
-    headers: List[str] = []
-    seqs: List[str] = []
-    buf: List[str] = []
-    with in_afa.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+def _trim_python_streaming(
+    in_afa: Path,
+    out_afa: Path,
+    max_gap_fraction: float = 0.90,
+    zstd_bin: Optional[Path] = None,
+) -> Dict:
+    """Two-pass streaming gap trimmer using O(ncols) RAM (zero full-MSA buffering)."""
+    # Pass 1: count sequences & per-column gap counts
+    gap_counts: List[int] = []
+    n_seqs = 0
+    ncols = 0
+    col_pos = 0
+
+    def finish_p1() -> None:
+        nonlocal ncols, col_pos
+        if n_seqs == 1:
+            ncols = col_pos
+        elif n_seqs > 1 and col_pos != ncols:
+            raise ValueError(
+                f"Inconsistent MSA sequence length at record #{n_seqs} in {in_afa}: "
+                f"expected {ncols}, got {col_pos}"
+            )
+        col_pos = 0
+
+    with open_text_stream(in_afa, zstd_bin=zstd_bin) as fin:
+        for line in fin:
             s = line.strip()
             if not s:
                 continue
             if s.startswith(">"):
-                if headers:
-                    seqs.append("".join(buf))
-                headers.append(s)
-                buf = []
+                if n_seqs > 0:
+                    finish_p1()
+                n_seqs += 1
             else:
-                buf.append(s)
-        if headers:
-            seqs.append("".join(buf))
+                if n_seqs == 1:
+                    if col_pos + len(s) > len(gap_counts):
+                        gap_counts.extend([0] * (col_pos + len(s) - len(gap_counts)))
+                for ch in s:
+                    if ch in "-.":
+                        gap_counts[col_pos] += 1
+                    col_pos += 1
+    if n_seqs > 0:
+        finish_p1()
 
-    n = len(seqs)
-    if n == 0:
-        return 0
-    ncols = len(seqs[0])
-    max_gaps = int(n * max_gap_fraction)
-    gap_counts = [0] * ncols
-    for seq in seqs:
-        for i, ch in enumerate(seq):
-            if ch in "-.":
-                gap_counts[i] += 1
-    keep = [i for i, g in enumerate(gap_counts) if g <= max_gaps]
+    if n_seqs == 0 or ncols == 0:
+        return {"n_sequences": 0, "raw_cols": 0, "kept_cols": 0, "retention_pct": 0.0}
 
+    max_gaps = int(math.floor(n_seqs * max_gap_fraction + 1e-12))
+    keep_idx = [i for i, g in enumerate(gap_counts[:ncols]) if g <= max_gaps]
+
+    # Pass 2: stream sequences out keeping selected columns
     out_afa.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_afa.with_suffix(out_afa.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as fout:
-        for hdr, seq in zip(headers, seqs):
-            fout.write(hdr + "\n")
-            fout.write("".join(seq[i] for i in keep) + "\n")
+    with open_text_stream(in_afa, zstd_bin=zstd_bin) as fin, tmp.open("w", encoding="utf-8") as fout:
+        cur_hdr: Optional[str] = None
+        chunks: List[str] = []
+        for line in fin:
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(">"):
+                if cur_hdr is not None:
+                    seq = "".join(chunks)
+                    fout.write(cur_hdr + "\n")
+                    fout.write("".join(seq[i] for i in keep_idx) + "\n")
+                cur_hdr = s
+                chunks = []
+            else:
+                chunks.append(s)
+        if cur_hdr is not None:
+            seq = "".join(chunks)
+            fout.write(cur_hdr + "\n")
+            fout.write("".join(seq[i] for i in keep_idx) + "\n")
     tmp.replace(out_afa)
-    return len(keep)
+    kept = len(keep_idx)
+    return {
+        "n_sequences": n_seqs,
+        "raw_cols": ncols,
+        "kept_cols": kept,
+        "retention_pct": round(100.0 * kept / ncols, 2),
+        "max_gap": max_gap_fraction,
+    }
+
+
+def trim_alignment_gap(
+    in_afa: Path,
+    out_afa: Path,
+    max_gap_fraction: float = 0.90,
+    *,
+    diag_bin: Optional[Path] = None,
+    zstd_bin: Optional[Path] = None,
+    stage_dir: Optional[Path] = None,
+    use_shm: bool = True,
+) -> Dict:
+    """Filter alignment columns whose gap fraction exceeds `max_gap_fraction`."""
+    if diag_bin is not None and diag_bin.is_file():
+        out_afa.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_afa.with_suffix(out_afa.suffix + ".tmp")
+        with stage_uncompressed_file(
+            in_afa,
+            stage_dir or out_afa.parent / "_stage",
+            zstd_bin=zstd_bin,
+            use_shm=use_shm,
+        ) as plain_in:
+            res = run_command(
+                [
+                    str(diag_bin),
+                    "trim",
+                    "--in",
+                    str(plain_in),
+                    "--out",
+                    str(tmp),
+                    "--max-gap",
+                    f"{max_gap_fraction:.6f}",
+                ],
+                check=True,
+            )
+        tmp.replace(out_afa)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+    return _trim_python_streaming(in_afa, out_afa, max_gap_fraction=max_gap_fraction, zstd_bin=zstd_bin)
+
+
+def _out_name_for_msa(msa: Path) -> str:
+    name = msa.name
+    for ext in (".zst", ".gz"):
+        if name.lower().endswith(ext):
+            name = name[: -len(ext)]
+    return name
 
 
 def run_msa_trimming(msa_files: List[Path], out_dir: Path, cfg: RunConfig) -> List[Path]:
-    """Trim all replicate alignments (skips already-trimmed outputs)."""
+    """Trim all replicate alignments with checkpointing, --force, and parallel workers."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    trimmed: List[Path] = []
-    for msa in msa_files:
-        out_p = out_dir / msa.name
-        if not out_p.is_file() or out_p.stat().st_size == 0:
-            trim_alignment_gap(msa, out_p, max_gap_fraction=cfg.max_gap_fraction)
-        trimmed.append(out_p)
-    return trimmed
+
+    def trim_one(msa: Path) -> Tuple[Path, Dict]:
+        out_p = out_dir / _out_name_for_msa(msa)
+        done_json = out_dir / f"{out_p.stem}.trim.json"
+        if not cfg.force and out_p.is_file() and out_p.stat().st_size > 0 and done_json.is_file():
+            return out_p, json.loads(done_json.read_text(encoding="utf-8"))
+        if cfg.max_gap_fraction >= 1.0:
+            # Pass-through without column removal (decompress if needed)
+            with stage_uncompressed_file(
+                msa, out_dir / "_stage", zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm
+            ) as plain:
+                if plain != out_p:
+                    tmp = out_p.with_suffix(out_p.suffix + ".tmp")
+                    tmp.write_bytes(plain.read_bytes())
+                    tmp.replace(out_p)
+            stats = {"skipped_trim": True, "max_gap": cfg.max_gap_fraction}
+        else:
+            stats = trim_alignment_gap(
+                msa,
+                out_p,
+                max_gap_fraction=cfg.max_gap_fraction,
+                diag_bin=cfg.tools.superphylo_diag,
+                zstd_bin=cfg.tools.zstd,
+                stage_dir=out_dir / "_stage",
+                use_shm=cfg.use_shm,
+            )
+        write_json_atomic(done_json, stats)
+        return out_p, stats
+
+    max_workers = max(1, min(cfg.workers, len(msa_files), 8))
+    if max_workers == 1:
+        results = [trim_one(m) for m in msa_files]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(trim_one, msa_files))
+    return [p for p, _ in results]

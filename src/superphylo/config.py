@@ -44,12 +44,20 @@ def stratified_replicates(count: int = 25) -> List[ReplicateSpec]:
     return extra
 
 
+def parse_gpu_ids(gpus: Optional[str]) -> List[str]:
+    """Parse a comma-separated GPU ID string (e.g. '0,1,2') into clean IDs."""
+    if not gpus:
+        return []
+    return [g.strip() for g in gpus.split(",") if g.strip()]
+
+
 @dataclass
 class ToolPaths:
     supermuscle: Optional[Path] = None
     superfasttree: Optional[Path] = None
     veryfasttree: Optional[Path] = None
     supermre: Optional[Path] = None
+    superphylo_diag: Optional[Path] = None
     zstd: Optional[Path] = None
 
     @classmethod
@@ -89,6 +97,11 @@ class ToolPaths:
                 ["supermre"],
                 [bin_dir / "supermre", bin_dir / "supermre.exe"],
             ),
+            superphylo_diag=find_one(
+                "SUPERPHYLO_DIAG",
+                ["superphylo-diag"],
+                [bin_dir / "superphylo-diag", bin_dir / "superphylo-diag.exe"],
+            ),
             zstd=find_one("SUPERPHYLO_ZSTD", ["zstd"], []),
         )
 
@@ -98,6 +111,7 @@ class ToolPaths:
             "superfasttree": str(self.superfasttree) if self.superfasttree else None,
             "veryfasttree": str(self.veryfasttree) if self.veryfasttree else None,
             "supermre": str(self.supermre) if self.supermre else None,
+            "superphylo_diag": str(self.superphylo_diag) if self.superphylo_diag else None,
             "zstd": str(self.zstd) if self.zstd else None,
         }
 
@@ -111,14 +125,20 @@ class RunConfig:
     until: str = "analyze"
     msa_mode: str = "super5"
     max_gap_fraction: float = 0.90
+    sanitize_ids: str = "auto"  # "auto" | "always" | "never"
+    dedup: bool = False
     tree_engine: str = "superfasttree"
-    tree_model: str = "lg"
+    tree_model: str = "auto"  # "auto" (lg for protein, gtr for nt) or explicit model
     tree_gamma: bool = True
     double_precision: bool = True
     tree_ext: str = "AUTO"
     gpus: Optional[str] = None
     threads: int = 16
     workers: int = 1
+    use_shm: bool = True
+    strict_binary: bool = False
+    collapse_exact: int = 1
+    collapse_proj: float = 0.20
     refit_branch_lengths: bool = False
     taxonomy_path: Optional[Path] = None
     keep_work: bool = False
