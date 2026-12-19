@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 PRESETS = {
     "fast": {"replicates": 9, "refit_branch_lengths": False},
-    "balanced": {"replicates": 13, "refit_branch_lengths": False},
+    "balanced": {"replicates": 25, "refit_branch_lengths": False},
     "accurate": {"replicates": 25, "refit_branch_lengths": True},
 }
 
@@ -121,7 +121,7 @@ class RunConfig:
     output_dir: Path
     input_fasta: Optional[Path] = None
     msa_inputs: Optional[List[Path]] = None
-    replicates: int = 13
+    replicates: int = 25
     until: str = "analyze"
     msa_mode: str = "super5"
     max_gap_fraction: float = 0.90

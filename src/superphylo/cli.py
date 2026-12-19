@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=list(PRESETS.keys()),
         default="balanced",
-        help="Speed/accuracy preset: fast (K=9), balanced (K=13), accurate (K=25 + refit)",
+        help="Speed/accuracy preset: fast (K=9), balanced (K=25, default), accurate (K=25 + refit)",
     )
     p_run.add_argument("-k", "--replicates", type=int, default=None, help="Override perturbation replicate count")
     p_run.add_argument(

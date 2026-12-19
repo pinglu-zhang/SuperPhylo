@@ -412,6 +412,9 @@ class SuperPhyloTestSuite(unittest.TestCase):
 
     def test_cli_contract(self) -> None:
         parser = build_parser()
+        args_default = parser.parse_args(["run", "-i", "seqs.fa", "-o", "out_dir"])
+        self.assertEqual(args_default.preset, "balanced")
+        self.assertEqual(RunConfig(output_dir=Path("out_dir")).replicates, 25)
         args_run = parser.parse_args(
             ["run", "-i", "seqs.fa", "-o", "out_dir", "--preset", "accurate", "--strict-binary", "--gpus", "0,1"]
         )
