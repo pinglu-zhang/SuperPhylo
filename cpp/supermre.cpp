@@ -793,8 +793,13 @@ static vector<Track> trace(Sample &s, const vector<char> &core, int pivot, int t
 // Conditional mode of the graft position given each restricted tree.
 // Preserve unplaced tips at their observed multifurcation. Reinsert all
 // tips voting for the same edge together, leaving their order unresolved.
+// Damp polished split weights by the minimum empirical graft frequency
+// (ballot_count / R) among non-trivial regrafted clades (mass >= max(2, 0.5%
+// of split minor mass)) so a low-support rogue clade cannot fabricate 100%
+// projection support for an unsupported attachment.
 static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &core,
-                      vector<Track> &paths, const vector<vector<Graft>> &ballots) {
+                      vector<Track> &paths, const vector<vector<Graft>> &ballots,
+                      const vector<int> &mass) {
     const auto &s = profile[j];
     int d = (int)s.order.size(), m = (int)paths.size();
     sort(paths.begin(),paths.end(),[](const Track &a, const Track &b) {
@@ -832,31 +837,58 @@ static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &
         head = b;
         moved[b] = true;
     }
+    int r_tot = (int)profile.size();
+    vector<double> b_conf(d, 1.0);
+    for (int b = 0; b < d; ++b) {
+        if (moved[b] && !ballots[b].empty()) {
+            b_conf[b] = (double)ballots[b].front().count / (double)r_tot;
+        }
+    }
     Sample clean;
     clean.order.reserve(d);
+    vector<int> pref_mass;
+    pref_mass.reserve(d + 1);
+    pref_mass.push_back(0);
+    auto push_b = [&](int b) {
+        clean.order.push_back(b);
+        pref_mass.push_back(pref_mass.back() + mass[b]);
+    };
+    int tot_all_mass = accumulate(mass.begin(), mass.end(), 0);
     int i = 0;
     for (int h = 0; h < (int)paths.size(); ++h) {
         auto &p = paths[h];
         while (i < p.r) {
             begin[i] = (int)clean.order.size();
             int b = s.order[i++];
-            if (!moved[b]) clean.order.push_back(b);
+            if (!moved[b]) push_b(b);
         }
-        for (int b = vertex[h]; b >= 0; b = next[b]) clean.order.push_back(b);
+        for (int b = vertex[h]; b >= 0; b = next[b]) push_b(b);
         auto emit = [&]() {
-            int l = begin[p.l], r = (int)clean.order.size();
-            if (p.weight >= 0 && r-l >= 2 && r-l <= d-2)
-                clean.edges.push_back({l,r,p.weight});
+            int l = begin[p.l], rr = (int)clean.order.size();
+            if (p.weight >= 0 && rr - l >= 2 && rr - l <= d - 2) {
+                int m_sub = pref_mass[rr] - pref_mass[l];
+                int m_min = min(m_sub, tot_all_mass - m_sub);
+                double thresh = max(2.0, 0.005 * (double)m_min);
+                double sc = 1.0;
+                for (int k = l; k < rr; ++k) {
+                    int b = clean.order[k];
+                    if (moved[b] && (double)mass[b] >= thresh) {
+                        sc = min(sc, b_conf[b]);
+                    }
+                }
+                clean.edges.push_back({l, rr, p.weight * sc});
+            }
         };
         emit();
-        for (int b = first[h]; b >= 0; b = next[b]) clean.order.push_back(b);
+        for (int b = first[h]; b >= 0; b = next[b]) push_b(b);
         if (first[h] >= 0) emit();
     }
     clean.orient(0);
     return clean;
 }
 
-static vector<Sample> polish(vector<Sample> &profile, const vector<int> &anchors) {
+static vector<Sample> polish(vector<Sample> &profile, const vector<int> &anchors,
+                             const vector<int> &mass) {
     int d = (int)profile.front().order.size(), r = (int)profile.size();
     vector<char> core(d);
     for (int b : anchors) core[b] = true;
@@ -873,7 +905,7 @@ static vector<Sample> polish(vector<Sample> &profile, const vector<int> &anchors
             return a.key.a < b.key.a;
         });
     vector<Sample> clean(r);
-    for (int j = 0; j < r; ++j) clean[j] = regraft(profile,j,core,paths[j],ballots);
+    for (int j = 0; j < r; ++j) clean[j] = regraft(profile,j,core,paths[j],ballots,mass);
     for (auto &s : profile) s.orient(0);
     return clean;
 }
@@ -949,7 +981,7 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
     }
     auto anchors = landmarks(mass,votes,profile);
     if (!anchors.empty()) {
-        auto clean = polish(profile,anchors);
+        auto clean = polish(profile,anchors,mass);
         auto extra = candidates(clean,blocks,counts);
         for (auto &e : extra) e.tree += r;
         votes.insert(votes.end(),extra.begin(),extra.end());
@@ -1149,7 +1181,7 @@ static void append_tree_list(const string &list_path, vector<string> &paths) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "SuperMRE v0.2.0 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
+            "SuperMRE v0.2.1 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
             "Usage: %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
             "Options:\n"
             "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default: 0.20; 0 disables)\n"
@@ -1179,7 +1211,7 @@ int main(int argc, char **argv) {
                 print_usage(argv[0]);
                 return 0;
             } else if (arg == "-v" || arg == "--version") {
-                printf("supermre 0.2.0\n");
+                printf("supermre 0.2.1\n");
                 return 0;
             } else if (arg == "--strict-binary") {
                 strict_binary = true;
