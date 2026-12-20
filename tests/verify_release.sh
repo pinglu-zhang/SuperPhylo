@@ -10,7 +10,11 @@ esac
 base=$(cd "$(dirname "$0")/../.." && pwd)
 phy="$base/SuperPhylo"
 muscle="$base/muscle"
-tree="$base/superFastTree"
+if [[ -d "$base/SuperFastTree" ]]; then
+    tree="$base/SuperFastTree"
+else
+    tree="$base/superFastTree"
+fi
 jobs=${JOBS:-4}
 work=$(mktemp -d "${TMPDIR:-/tmp}/superphylo-verify.XXXXXXXX")
 echo "Builds, logs and results are in $work"
@@ -86,7 +90,7 @@ cmake -S "$tree" -B "$work/sft" -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON "${tree
 cmake --build "$work/sft" --parallel "$jobs"
 ctest --test-dir "$work/sft" --output-on-failure
 cmake --install "$work/sft" --prefix "$work/prefix"
-export SUPERPHYLO_SUPERFASTTREE="$work/prefix/bin/superFastTree"
+export SUPERPHYLO_SUPERFASTTREE="$work/prefix/bin/superfasttree"
 if [[ $mode == cpu ]]; then
     export SUPERPHYLO_SUPERMUSCLE="$work/prefix/bin/supermuscle"
 fi

@@ -6,7 +6,7 @@
 # Run downstream analysis / consensus directly:
 #   docker run --rm -v "$PWD:/data" superphylo:latest superphylo analyze --tree /data/t.nwk --replicates /data/reps/*.nwk -o /data/out
 #
-# For full `superphylo run` from FASTA, mount external `supermuscle` & `superFastTree`
+# For full `superphylo run` from FASTA, mount external `supermuscle` & `superfasttree`
 # binaries into /usr/local/bin or set SUPERPHYLO_SUPERMUSCLE / SUPERPHYLO_SUPERFASTTREE.
 
 FROM ubuntu:22.04 AS builder

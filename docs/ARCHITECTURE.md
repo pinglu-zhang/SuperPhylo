@@ -3,7 +3,7 @@
 ## 1. Design Principles
 
 1. **Clean Separation of Engines vs. Framework**:
-   - Alignment ([SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE)) and ML tree search ([superFastTree](https://github.com/pinglu-zhang/SuperFastTree) / `VeryFastTree`) live in their own dedicated repositories and are invoked via clean, logged CLI adapters.
+   - Alignment ([SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE)) and ML tree search ([SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) / `VeryFastTree`) live in their own dedicated repositories and are invoked via clean, logged CLI adapters.
    - `SuperPhylo` owns everything around them: input QC & reversible ID sanitization, stratified perturbation MSA scheduling, streaming alignment trimming, multi-GPU / multi-worker replicate execution, **native C++17 `SuperMRE` (`Proj20`) consensus**, EBC-preserving ML branch-length refitting, **native C++17 depth-stratified diagnostics & Perturbation-TBE rogue detection**, multi-rank taxonomic clade anatomy, iTOL v5 export, and Markdown/JSON reporting.
 2. **Native tools and Python fallbacks**
    - The Python 3.9+ package uses the standard library. Consensus and convergence require `supermre`. Native transfer diagnostics require `superphylo-diag`. The Python fallback reports unavailable metrics. A full FASTA run also needs SuperMUSCLE and a tree engine. Reading `.zst` files requires the zstd CLI.
@@ -43,7 +43,7 @@ Unified 5-subcommand native diagnostic and utility kernel using 128-bit SplitMix
 | **1. Input QC** | `qc.py` | Streaming FASTA/gzip/zstd inspection, protein/nucleotide alphabet detection, duplicate/unsafe Newick ID detection, reversible ID sanitization (`id_map.tsv`), optional exact-sequence deduplication (`dedup_map.tsv`). |
 | **2. Stratified MSA** | `msa.py` | Runs `-super5` by default or `-align` per seed and permutation. Only Super5 receives explicit alphabet flags. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`. |
 | **3. Streaming Trim** | `trim.py` | Wraps `superphylo-diag trim` (with pure-Python fallback) for `gap90` filtering on plain, `.gz`, or `.zst` alignments. |
-| **4. Replicate ML Trees** | `tree.py` | Drives `superFastTree` / `VeryFastTree` with auto protein/DNA models (`-lg` / `-nt -gtr`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues or multi-worker CPU scheduling, `/dev/shm` staging, atomic checkpoints, and per-replicate log archiving. |
+| **4. Replicate ML Trees** | `tree.py` | Drives `SuperFastTree` / `VeryFastTree` with auto protein/DNA models (`-lg` / `-nt -gtr`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues or multi-worker CPU scheduling, `/dev/shm` staging, atomic checkpoints, and per-replicate log archiving. |
 | **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support` (preserving EBC values), and reversible original leaf-ID restoration (`restore_leaf_ids`). |
 | **6. Analysis** | `analysis/` | Diagnostics, taxonomy, reference comparisons, convergence, reports and iTOL export. Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the available count R, appending R if absent. The first tree represents K=1. `convergence.tsv` reports normalized RF distance to the full consensus. |
 

@@ -16,7 +16,7 @@ All notable changes to **SuperPhylo** are documented in this file.
   - `trim`: Two-pass `O(ncols)`-RAM streaming gap-column MSA trimmer.
 - **Production Pipeline, Reporting & Visualization (`src/superphylo/`)**:
   - Default `K = 25` stratified perturbation ensemble (`none_0` + 4 permutations × 6 seeds).
-  - GPU workers set `CUDA_VISIBLE_DEVICES` and pass `-gpu` to SuperMUSCLE and `-ext CUDA` to superFastTree. Added `--msa-mode`, `--alphabet` and per-worker log archives.
+  - GPU workers set `CUDA_VISIBLE_DEVICES` and pass `-gpu` to SuperMUSCLE and `-ext CUDA` to SuperFastTree. Added `--msa-mode`, `--alphabet` and per-worker log archives.
   - Markdown and JSON reports, TSV tables, convergence curves and optional iTOL annotations.
 - **Packaging, Examples & Documentation**:
   - Make and CMake installation targets, CI and bundled `examples/toy_20seq/` inputs.

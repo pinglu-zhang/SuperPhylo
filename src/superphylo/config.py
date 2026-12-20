@@ -164,8 +164,13 @@ class ToolPaths:
             ),
             superfasttree=find_one(
                 "SUPERPHYLO_SUPERFASTTREE",
-                ["superFastTree", "superfasttree"],
-                [REPO_ROOT.parent / "superFastTree" / "build" / "superFastTree"],
+                ["superfasttree", "superFastTree"],
+                [
+                    REPO_ROOT.parent / d / b / exe
+                    for d in ("SuperFastTree", "superFastTree")
+                    for b in ("build-cpu", "build-cuda", "build")
+                    for exe in ("superfasttree", "superFastTree")
+                ],
             ),
             veryfasttree=find_one(
                 "SUPERPHYLO_VERYFASTTREE",

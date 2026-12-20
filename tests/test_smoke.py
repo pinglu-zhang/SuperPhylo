@@ -468,7 +468,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
             log_file = root / "calls.log"
             mock_bin.write_text(
                 "#!/usr/bin/env bash\n"
-                "if [ \"$1\" = --version ]; then echo 'superFastTree 1.0.0 (OpenMP, CUDA)'; exit 0; fi\n"
+                "if [ \"$1\" = --version ]; then echo 'SuperFastTree 1.0.0 (OpenMP, CUDA)'; exit 0; fi\n"
                 f"out=''\n"
                 f"prev=''\n"
                 f"for a in \"$@\"; do\n"
@@ -920,7 +920,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 f"echo msa >> '{calls}'\ncp \"$2\" \"$4\"\n"
             )
             tools.superfasttree.write_text(
-                "#!/bin/sh\ncase $1 in --version) echo 'superFastTree 1.0.0'; exit 0;; esac\n"
+                "#!/bin/sh\ncase $1 in --version) echo 'SuperFastTree 1.0.0'; exit 0;; esac\n"
                 f"echo tree >> '{calls}'\n"
                 "while [ \"$1\" != '-out' ]; do shift; done\n"
                 "echo '((SP0000001,SP0000002)0.97,SP0000003,SP0000004);' > \"$2\"\n"

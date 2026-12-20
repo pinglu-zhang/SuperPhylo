@@ -32,4 +32,4 @@ e0f6422297d192029c291821017bff128e6e85646d817da17a93bc46912230fe  real_lucaprot_
 
 ## Checking a build
 
-Run `bash tests/verify_release.sh cpu` with the [sibling checkouts](INSTALLATION.md#install-all-three-repositories). The script prints its temporary output directory. Keep `check.json`, `demo/work/run_config.json`, the engine logs, `supermre_stats.json` and the summary with the compiler version and host configuration. The optional `gpu` mode checks SuperMUSCLE offload and runs CUDA CTest targets. The tree determinism checks in `superFastTree/tests/determinism.py` require an AVX512-capable build and host.
+Run `bash tests/verify_release.sh cpu` with the [sibling checkouts](INSTALLATION.md#install-all-three-repositories). The script prints its temporary output directory. Keep `check.json`, `demo/work/run_config.json`, the engine logs, `supermre_stats.json` and the summary with the compiler version and host configuration. The optional `gpu` mode checks SuperMUSCLE offload and runs CUDA CTest targets. The tree determinism checks in `SuperFastTree/tests/determinism.py` require an AVX512-capable build and host.

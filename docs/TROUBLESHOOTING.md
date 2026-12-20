@@ -5,11 +5,11 @@
 **Symptom**: `ready_core` is `true`, but `ready_end_to_end` is `false`.
 
 **Fix**:
-- If you only need `supermre` or `superphylo analyze` on existing trees, you do **not** need `SuperMUSCLE` or `superFastTree`.
-- For end-to-end `superphylo run`, install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [superFastTree](https://github.com/pinglu-zhang/SuperFastTree), then either add their binaries to `PATH` or point directly to them:
+- If you only need `supermre` or `superphylo analyze` on existing trees, you do **not** need `SuperMUSCLE` or `SuperFastTree`.
+- For end-to-end `superphylo run`, install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree), then either add their binaries to `PATH` or point directly to them:
   ```bash
-  export SUPERPHYLO_SUPERMUSCLE=/path/to/SuperMUSCLE/bin/muscle
-  export SUPERPHYLO_SUPERFASTTREE=/path/to/superFastTree/build/superFastTree
+  export SUPERPHYLO_SUPERMUSCLE=/path/to/SuperMUSCLE/bin/supermuscle
+  export SUPERPHYLO_SUPERFASTTREE=/path/to/SuperFastTree/build-cpu/superfasttree
   superphylo check
   ```
 
@@ -68,7 +68,7 @@ Check the staging path and estimated size in progress output. Reduce concurrent 
 
 ## 6. Out of Memory (OOM) or CPU Thread Oversubscription
 
-**Symptom**: System swaps heavily or OOM-kills `superFastTree` / `SuperMUSCLE` when running multiple concurrent workers.
+**Symptom**: System swaps heavily or OOM-kills `SuperFastTree` / `SuperMUSCLE` when running multiple concurrent workers.
 
 **Fix**:
 - Check `effective_workers × threads` in `work/run_config.json`. With a GPU list, the worker limit is the number of distinct IDs, capped by the replicate count.

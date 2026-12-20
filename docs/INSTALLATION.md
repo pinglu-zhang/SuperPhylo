@@ -15,7 +15,7 @@ The default SuperPhylo Make and CMake builds use the compiler’s target. `PORTA
 | Python | Python 3.9+ | No third-party runtime packages for the CLI |
 | Compression (optional) | `zstd` CLI | Strongly recommended for compressing replicate MSAs (`.afa.zst`) |
 | Alignment engine (for `run`) | [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) v1.0.0+ | Generates stratified perturbation MSA ensembles |
-| Tree engine (for `run`) | [superFastTree](https://github.com/pinglu-zhang/SuperFastTree) v1.0.0+ or `VeryFastTree` | Infers replicate ML trees & optional `-nome -mllen` branch-length refit |
+| Tree engine (for `run`) | [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) v1.0.0+ or `VeryFastTree` | Infers replicate ML trees & optional `-nome -mllen` branch-length refit |
 
 ---
 
@@ -81,18 +81,18 @@ All three binaries report **`1.0.0`**.
 
 ---
 
-## 4. Connecting External Engines (`SuperMUSCLE` & `superFastTree`)
+## 4. Connecting External Engines (`SuperMUSCLE` & `SuperFastTree`)
 
 SuperPhylo discovers external tools automatically in this priority order:
 
 1. **Explicit environment variable** (highest priority)
-2. Local `bin/` and sibling builds at `../muscle/bin/supermuscle`, `../muscle/bin/muscle` or `../superFastTree/build/superFastTree`
+2. Local `bin/` and sibling builds at `../muscle/bin/supermuscle`, `../muscle/bin/muscle` or `../SuperFastTree/build-cpu/superfasttree`
 3. **System `PATH`**
 
 | Tool | Environment Variable | `PATH` Binary Names | Sibling Repo Auto-Detect |
 | :--- | :--- | :--- | :--- |
 | SuperMUSCLE | `SUPERPHYLO_SUPERMUSCLE` | `supermuscle`, `muscle` | `../muscle/bin/supermuscle` or `../muscle/bin/muscle` |
-| superFastTree | `SUPERPHYLO_SUPERFASTTREE` | `superFastTree`, `superfasttree` | `../superFastTree/build/superFastTree` |
+| SuperFastTree | `SUPERPHYLO_SUPERFASTTREE` | `superfasttree`, `superFastTree` | `../SuperFastTree/build-cpu/superfasttree` |
 | VeryFastTree | `SUPERPHYLO_VERYFASTTREE` | `VeryFastTree`, `veryfasttree` | — |
 | SuperMRE | `SUPERPHYLO_SUPERMRE` | `supermre` | `./bin/supermre` |
 | Diagnostic kernel | `SUPERPHYLO_DIAG` | `superphylo-diag` | `./bin/superphylo-diag` |
@@ -102,7 +102,7 @@ Example environment configuration in `~/.bashrc`:
 
 ```bash
 export SUPERPHYLO_SUPERMUSCLE=/opt/SuperMUSCLE/bin/supermuscle
-export SUPERPHYLO_SUPERFASTTREE=/opt/superFastTree/build-cpu/superFastTree
+export SUPERPHYLO_SUPERFASTTREE=/opt/SuperFastTree/build-cpu/superfasttree
 ```
 
 ---
@@ -124,7 +124,7 @@ Example output (selected fields)
   "ready_end_to_end": true,
   "tools": {
     "supermuscle": "/opt/SuperMUSCLE/bin/muscle",
-    "superfasttree": "/opt/superFastTree/build/superFastTree",
+    "superfasttree": "/opt/SuperFastTree/build-cpu/superfasttree",
     "veryfasttree": null,
     "supermre": "/path/to/SuperPhylo/bin/supermre",
     "superphylo_diag": "/path/to/SuperPhylo/bin/superphylo-diag",
@@ -170,14 +170,14 @@ Start in an empty directory on Linux x86-64 with Git, GNU Make, GNU patch, CMake
 ```bash
 PREFIX="$HOME/.local"
 git clone https://github.com/pinglu-zhang/SuperMUSCLE.git muscle
-git clone https://github.com/pinglu-zhang/SuperFastTree.git superFastTree
+git clone https://github.com/pinglu-zhang/SuperFastTree.git SuperFastTree
 git clone https://github.com/pinglu-zhang/SuperPhylo.git SuperPhylo
 
 make -C muscle -j"$(nproc)" CPU_ONLY=1
 make -C muscle install PREFIX="$PREFIX"
-cmake -S superFastTree -B superFastTree/build-cpu -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=OFF
-cmake --build superFastTree/build-cpu --parallel "$(nproc)"
-cmake --install superFastTree/build-cpu --prefix "$PREFIX"
+cmake -S SuperFastTree -B SuperFastTree/build-cpu -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=OFF
+cmake --build SuperFastTree/build-cpu --parallel "$(nproc)"
+cmake --install SuperFastTree/build-cpu --prefix "$PREFIX"
 make -C SuperPhylo -j"$(nproc)"
 make -C SuperPhylo install PREFIX="$PREFIX"
 
@@ -185,7 +185,7 @@ python3 -m venv "$PREFIX/share/superphylo/venv"
 "$PREFIX/share/superphylo/venv/bin/python" -m pip install ./SuperPhylo
 export PATH="$PREFIX/share/superphylo/venv/bin:$PREFIX/bin:$PATH"
 supermuscle -version
-superFastTree --version
+superfasttree --version
 supermre --version
 superphylo-diag --version
 superphylo --version

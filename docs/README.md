@@ -6,7 +6,7 @@ Welcome to the **SuperPhylo v1.0.0** documentation. SuperPhylo is an end-to-end 
 
 | Guide | What you will learn |
 | :--- | :--- |
-| [INSTALLATION.md](INSTALLATION.md) | Building native C++17 engines (`supermre`, `superphylo-diag`), installing the Python package, connecting `SuperMUSCLE` / `superFastTree`, Docker, and `superphylo check` |
+| [INSTALLATION.md](INSTALLATION.md) | Building native C++17 engines (`supermre`, `superphylo-diag`), installing the Python package, connecting `SuperMUSCLE` / `SuperFastTree`, Docker, and `superphylo check` |
 | [USER_GUIDE.md](USER_GUIDE.md) | Running `superphylo run` from FASTA or existing MSAs, presets (`fast` / `balanced` / `accurate`), multi-GPU scheduling, resumable checkpoints, and output layouts |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Depth-stratified EBC vs. SH traffic lights, `Perturbation-TBE` rogue-taxon attribution, `SuperMRE Proj20`, multi-rank taxonomy anatomy, convergence curves, and iTOL v5 export |
 | [CLI_REFERENCE.md](CLI_REFERENCE.md) | Complete CLI flags, defaults, JSON outputs, and TSV schemas for `superphylo`, `supermre`, and `superphylo-diag` |
@@ -40,5 +40,5 @@ cat /tmp/toy_demo_out/diagnostics/rogue_taxa.tsv
 SuperPhylo orchestrates two companion GPU-accelerated phylogenetic engines:
 
 - **Alignment engine**: [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) — GPU-accelerated stratified MSA perturbation ensembles (`super5 -perm -perturb -gpu`)
-- **ML tree engine**: [superFastTree](https://github.com/pinglu-zhang/SuperFastTree) — GPU-accelerated ultra-large ML tree inference (`-lg -gamma -double-precision -ext CUDA`)
+- **ML tree engine**: [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) — GPU-accelerated ultra-large ML tree inference (`-lg -gamma -double-precision -ext CUDA`)
 - **Framework & native C++17 consensus/diagnostics**: [SuperPhylo](https://github.com/pinglu-zhang/SuperPhylo) (this repository)

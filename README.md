@@ -22,7 +22,7 @@ FASTA Input (or pre-built --msa)
    ├─► 1. QC        : Alphabet detection, reversible Newick-ID sanitization, optional deduplication
    ├─► 2. MSA       : SuperMUSCLE stratified perturbation ensemble (default K=25: none_0 + 4 perms × 6 seeds)
    ├─► 3. Trim      : Native C++ two-pass O(ncols)-RAM streaming gap-column trimming (default gap90)
-   ├─► 4. Tree      : superFastTree (CUDA/CPU) or VeryFastTree multi-GPU/multi-worker ML inference
+   ├─► 4. Tree      : SuperFastTree (CUDA/CPU) or VeryFastTree multi-GPU/multi-worker ML inference
    ├─► 5. SuperMRE  : Native C++17 SuperMRE (Proj20) consensus + optional EBC-preserving ML branch-length refit
    └─► 6. Analyze   : Depth-stratified EBC vs. SH traffic lights, Perturbation-TBE rogues, multi-rank taxonomy,
                       iTOL annotations and report.md
@@ -93,7 +93,7 @@ superphylo analyze --tree consensus.nwk --support-kind ebc --replicates trees/*.
 
 Full guides live in [`docs/`](docs/README.md):
 
-- [**Installation Guide**](docs/INSTALLATION.md) — `make` / `PORTABLE=1` / `CMake` / `Docker`, connecting `SuperMUSCLE` & `superFastTree`, environment variables
+- [**Installation Guide**](docs/INSTALLATION.md) — `make` / `PORTABLE=1` / `CMake` / `Docker`, connecting `SuperMUSCLE` & `SuperFastTree`, environment variables
 - [**User Guide**](docs/USER_GUIDE.md) — `superphylo run` presets, multi-GPU scheduling, `--msa`, `--until` checkpoints, output layout
 - [Diagnostics and iTOL](docs/DIAGNOSTICS.md) covers depth tiers, support thresholds, transfer distance, taxonomy and convergence.
 - [**CLI Reference**](docs/CLI_REFERENCE.md) — Complete flag tables & output schemas for `superphylo`, `supermre`, and `superphylo-diag`
@@ -107,7 +107,7 @@ See [validation records](docs/VALIDATION.md) for the calibration cohort, timing 
 | Repository | Role |
 | :--- | :--- |
 | [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) | GPU/CPU stratified perturbation MSA engine (`super5 -perm -perturb -gpu`) |
-| [superFastTree](https://github.com/pinglu-zhang/SuperFastTree) | GPU/CPU ultra-large ML tree inference (`-lg -gamma -double-precision -ext CUDA`) |
+| [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) | GPU/CPU ultra-large ML tree inference (`-lg -gamma -double-precision -ext CUDA`) |
 | **SuperPhylo** *(this repo)* | End-to-end ensemble framework, native C++17 `SuperMRE`, diagnostics, taxonomy & iTOL reporting |
 
 ## Contributing & Changelog

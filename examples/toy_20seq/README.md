@@ -1,6 +1,6 @@
 # SuperPhylo 1-Minute Toy Demo (`toy_20seq`)
 
-This synthetic 20-taxon dataset lets you verify `supermre` and `superphylo analyze` immediately—**without needing external `SuperMUSCLE` or `superFastTree` binaries installed**.
+This synthetic 20-taxon dataset lets you verify `supermre` and `superphylo analyze` immediately—**without needing external `SuperMUSCLE` or `SuperFastTree` binaries installed**.
 
 ## What Is Inside
 

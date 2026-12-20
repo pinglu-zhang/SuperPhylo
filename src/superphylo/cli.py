@@ -60,7 +60,7 @@ def _detect_environment(engine: str = "superfasttree") -> Dict:
     if not tools.supermuscle:
         hints["supermuscle"] = "Install SuperMUSCLE (https://github.com/pinglu-zhang/SuperMUSCLE) or set SUPERPHYLO_SUPERMUSCLE."
     if not tools.superfasttree and not tools.veryfasttree:
-        hints["tree_engine"] = "Install superFastTree (https://github.com/pinglu-zhang/SuperFastTree) or set SUPERPHYLO_SUPERFASTTREE."
+        hints["tree_engine"] = "Install SuperFastTree (https://github.com/pinglu-zhang/SuperFastTree) or set SUPERPHYLO_SUPERFASTTREE."
     probes = {name: tools.probe(name) for name in tdict}
     core = all(probes[name]["ok"] for name in ("supermre", "superphylo_diag"))
     cpu = core and probes["supermuscle"]["ok"] and probes[engine]["ok"]

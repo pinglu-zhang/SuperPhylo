@@ -58,7 +58,7 @@ Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the
 Pass unique nonnegative CUDA indices with `--gpus`. One worker per listed GPU runs up to the replicate count. Each process sees its assigned device in `CUDA_VISIBLE_DEVICES`. The scheduler does the following.
 - Spawns one concurrent worker per GPU with isolated `CUDA_VISIBLE_DEVICES`
 - Passes `-gpu` to `SuperMUSCLE` during Stage 2
-- Passes `-ext CUDA` to `superFastTree` during Stage 4
+- Passes `-ext CUDA` to `SuperFastTree` during Stage 4
 
 ```bash
 # Run across 4 GPUs (16 CPU threads per worker)
