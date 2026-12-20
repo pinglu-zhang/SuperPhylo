@@ -23,3 +23,7 @@ runs/
 *.fasta
 *.tmp
 *.log
+
+# Keep bundled toy example dataset tracked
+!examples/
+!examples/**

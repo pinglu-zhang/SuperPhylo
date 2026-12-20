@@ -1,220 +1,404 @@
-"""End-to-end SuperPhylo workflow orchestrator (QC -> MSA -> Trim -> Tree -> SuperMRE -> Analysis)."""
+"""Run SuperPhylo from unaligned FASTA or an ordered collection of alignments."""
 
 from __future__ import annotations
 
+import csv
+import math
 import shutil
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from .analysis.diagnostics import export_itol_annotations, run_diagnostics
 from .analysis.report import generate_markdown_report
-from .analysis.taxonomy import evaluate_taxonomy_multi_rank
-from .analysis.topology import inspect_tree
+from .analysis.taxonomy import _inspect_taxonomy_columns, evaluate_taxonomy_multi_rank
+from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import RunConfig, parse_gpu_ids, stratified_replicates
 from .consensus import build_consensus, refit_branch_lengths, restore_leaf_ids
-from .msa import run_msa_ensemble
+from .msa import msa_spec, run_msa_ensemble
 from .qc import run_input_qc
-from .runner import write_json_atomic
-from .tree import detect_msa_alphabet, run_tree_ensemble
-from .trim import run_msa_trimming
+from .runner import (engine_record, file_record, load_checkpoint, log_progress, read_json,
+                     recorded_input, save_checkpoint, stage_input, stage_spec, write_json_atomic)
+from .tree import (MSA_EXTENSIONS, build_model_flags, detect_msa_alphabet, run_tree_ensemble,
+                   tree_spec, validate_stems)
+from .trim import run_msa_trimming, trim_spec
 
 
 def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
-    files: List[Path] = []
-    exts = (".afa", ".fa", ".fasta", ".zst", ".gz")
+    files = []
+    extensions = tuple(ext + compression for ext in MSA_EXTENSIONS for compression in ("", ".gz", ".zst"))
     for p in inputs:
         if p.is_dir():
-            files.extend(
-                sorted(
-                    x for x in p.iterdir()
-                    if x.is_file() and x.suffix.lower() in exts
-                )
-            )
+            matches = sorted(x for x in p.iterdir() if x.is_file() and x.name.lower().endswith(extensions))
+            if not matches:
+                raise FileNotFoundError(f"No alignment files in {p}")
+            files.extend(matches)
         else:
             files.append(p)
     if not files:
-        raise FileNotFoundError(f"No MSA files found in: {[str(p) for p in inputs]}")
+        raise ValueError("No MSA inputs supplied")
+    files = [p.resolve() for p in files]
+    for path in files:
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing or empty MSA file: {path}")
+    validate_stems(files)
     return files
 
 
-def run_pipeline(cfg: RunConfig) -> Dict:
-    """Execute the SuperPhylo workflow from FASTA or existing MSA(s)."""
+def _prepare_run(cfg, inputs, reps):
+    work = cfg.output_dir / "work"
+    path = work / "run_config.json"
+    workers = cfg.effective_workers(len(inputs) if cfg.msa_inputs else len(reps))
+    device = cfg.effective_device
+    log_progress(f"Device requested={cfg.requested_device} effective={device}, "
+                 f"{workers} workers × {cfg.threads} threads = {workers * cfg.threads}",
+                 quiet=cfg.quiet)
+    config = {
+        "requested_device": cfg.requested_device,
+        "effective_device": device,
+        "effective_workers": workers,
+        "worker_threads_total": workers * cfg.threads,
+        "input_fasta": str(cfg.input_fasta.resolve()) if cfg.input_fasta else None,
+        "msa_inputs": [str(p) for p in inputs] if cfg.msa_inputs else None,
+        "input_files": [file_record(p) for p in inputs],
+        "taxonomy": file_record(cfg.taxonomy_path) if cfg.taxonomy_path else None,
+        "output_dir": str(cfg.output_dir.resolve()),
+        "replicates": [asdict(r) for r in reps],
+        "n_replicates": len(inputs) if cfg.msa_inputs else len(reps),
+        "tools": cfg.tools.as_dict(),
+    }
+    for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup", "tree_engine",
+                "tree_model", "tree_gamma", "double_precision", "tree_ext", "gpus", "threads",
+                "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
+                "refit_branch_lengths", "keep_work", "force"):
+        config[key] = getattr(cfg, key)
+    previous = read_json(path)
+    changed = [k for k, v in config.items() if previous.get(k) != v]
+    if previous and changed:
+        log_progress("Run configuration changed. Rechecking dependent stages for " + ", ".join(changed),
+                     quiet=cfg.quiet)
+    if cfg.force:
+        # Retain a recoverable copy of prior analysis products outside the active output paths.
+        old = [cfg.output_dir / name for name in ("diagnostics", "itol", "taxonomy", "report.md", "summary.json")]
+        protected = inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else [])
+        for dest in old:
+            if any(p.resolve() == dest.resolve() or dest.resolve() in p.resolve().parents for p in protected):
+                raise ValueError(f"Cannot clear {dest} because it contains a run input")
+        archive = None
+        for dest in old:
+            if dest.exists() or dest.is_symlink():
+                if archive is None:
+                    archive = Path(tempfile.mkdtemp(prefix="previous_analysis_", dir=work))
+                dest.rename(archive / dest.name)
+    write_json_atomic(path, config)
+
+
+def _resume_alignment(rep, source, cfg, alphabet, work):
+    """Check a deleted raw MSA's recorded lineage all the way to a surviving output."""
+    raw = work / "msa" / "raw" / f"{rep.name}.afa"
+    if cfg.force or cfg.keep_work or cfg.until == "align" or raw.exists():
+        return None, None
+    msa = load_checkpoint(raw.with_suffix(".msa.done.json"), msa_spec(source, rep, cfg, alphabet),
+                          [raw], allow_removed=True)
+    if not msa:
+        return None, None
+    trimmed = work / "msa" / "trimmed" / raw.name
+    need_alignment = cfg.until == "trim" or (cfg.refit_branch_lengths and rep.name == "none_0")
+    trim = load_checkpoint(trimmed.with_suffix(".trim.done.json"), trim_spec(recorded_input(msa), cfg),
+                           [trimmed], allow_removed=not need_alignment)
+    if not trim:
+        return None, None
+    if trimmed.is_file():
+        return trimmed, None
+    tree = work / "trees" / f"{rep.name}.nwk"
+    spec = tree_spec(recorded_input(trim), cfg, alphabet)
+    if load_checkpoint(tree.with_suffix(".done.json"), spec, [tree]):
+        return None, tree
+    return None, None
+
+
+def _align_and_trim(cfg, reps, qc, work):
+    fasta = Path(qc["effective_fasta"])
+    upstream = read_json(work / "qc" / "qc.done.json")["fingerprint"]
+    source = {**file_record(fasta), "upstream": upstream}
+    todo, trimmed, trees = [], {}, {}
+    for rep in reps:
+        msa, tree = _resume_alignment(rep, source, cfg, qc["alphabet"], work)
+        if msa:
+            trimmed[rep.name] = msa
+        elif tree:
+            trees[rep.name] = tree
+        else:
+            todo.append(rep)
+    raw = []
+    if todo:
+        raw = run_msa_ensemble(fasta, work / "msa" / "raw", todo, cfg, qc_fingerprint=upstream,
+                               alphabet=qc["alphabet"])
+    if cfg.until == "align":
+        return raw, trees
+    if raw:
+        outputs = run_msa_trimming(raw, work / "msa" / "trimmed", cfg, from_raw=True)
+        trimmed.update((p.stem, p) for p in outputs)
+        if not cfg.keep_work:
+            for path in raw:
+                path.unlink(missing_ok=True)
+    return [trimmed[r.name] for r in reps if r.name in trimmed], trees
+
+
+def _restore_diagnostics(directory: Path, mapping: Dict[str, str]) -> None:
+    for filename in ("edges_diagnostics.tsv", "red_flags.tsv", "rogue_taxa.tsv"):
+        path = directory / filename
+        if not path.is_file():
+            continue
+        tmp = path.with_suffix(".tsv.tmp")
+        with path.open(encoding="utf-8", newline="") as src, tmp.open("w", encoding="utf-8", newline="") as dest:
+            rows = csv.DictReader(src, delimiter="\t")
+            writer = csv.DictWriter(dest, fieldnames=rows.fieldnames, delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            for row in rows:
+                for key in ("leaf_id", "lca_leaf_a", "lca_leaf_b"):
+                    if row.get(key):
+                        row[key] = mapping[row[key]]
+                writer.writerow(row)
+        tmp.replace(path)
+
+
+def _map_taxonomy(path: Path, mapping: Dict[str, str], work: Path) -> Path:
+    internal = {orig: clean for clean, orig in mapping.items()}
+    has_header, _ = _inspect_taxonomy_columns(path)
+    target = work / "qc" / "taxonomy_internal.tsv"
+    if target.resolve() == path.resolve():
+        raise ValueError(f"Mapped taxonomy destination conflicts with input {path}")
+    with path.open(encoding="utf-8") as src, target.open("w", encoding="utf-8") as dest:
+        for line in src:
+            if not line.strip():
+                continue
+            if has_header:
+                dest.write(line)
+                has_header = False
+                continue
+            name, sep, ranks = line.partition("\t")
+            if name in internal and sep:
+                dest.write(internal[name] + sep + ranks)
+    return target
+
+
+def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
+    inputs = [stage_input(p, p.with_suffix(".done.json")) for p in tree_files]
+    raw = work / "consensus_raw.nwk"
+    stats = work / "supermre_stats.json"
+    edges = work / "supermre_edges.tsv"
+    done = work / "supermre.done.json"
+    spec = stage_spec("supermre", inputs, cfg.tools.identity("supermre"), threads=cfg.threads,
+                      strict_binary=cfg.strict_binary, collapse_exact=cfg.collapse_exact,
+                      collapse_proj=cfg.collapse_proj)
+    cached = None if cfg.force else load_checkpoint(done, spec, [raw, stats, edges])
+    if not cached:
+        build_consensus(tree_files, raw, supermre_bin=cfg.tools.supermre, threads=cfg.threads,
+                        stats_json=stats, edge_table=edges, strict_binary=cfg.strict_binary,
+                        collapse_exact=cfg.collapse_exact, collapse_proj=cfg.collapse_proj)
+        cached = save_checkpoint(done, spec, [raw, stats, edges])
+    summary["supermre"] = read_json(stats)
+    if not cfg.refit_branch_lengths:
+        return raw, cached
+
+    refitted = work / "consensus_mllen_ebc.nwk"
+    refit_log = work / "logs" / "refit.log"
+    meta = work / "refit.json"
+    done = work / "refit.done.json"
+    diag = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
+    spec = stage_spec("refit", [recorded_input(cached), file_record(trimmed_files[0])],
+                      cfg.tools.identity(cfg.tree_engine), transfer=diag, model=cfg.tree_model,
+                      alphabet=alphabet, tree_gamma=cfg.tree_gamma, double_precision=cfg.double_precision,
+                      threads=cfg.threads, tree_ext=cfg.tree_ext, gpus=parse_gpu_ids(cfg.gpus))
+    outputs = [refitted, meta, refit_log]
+    previous = None if cfg.force else load_checkpoint(done, spec, outputs)
+    if previous:
+        summary["refit"] = read_json(meta)
+        return refitted, previous
+
+    gpu_ids = parse_gpu_ids(cfg.gpus)
+    result = refit_branch_lengths(
+        raw, trimmed_files[0], refitted,
+        tree_bin=cfg.tools.require(cfg.tree_engine), model=cfg.tree_model, alphabet=alphabet,
+        gamma=cfg.tree_gamma, double_precision=cfg.double_precision, threads=cfg.threads,
+        ext=cfg.tree_ext, gpu_id=gpu_ids[0] if gpu_ids else None,
+        diag_bin=cfg.tools.superphylo_diag, zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm, quiet=cfg.quiet,
+        log_file=refit_log,
+    )
+    summary["refit"] = result
+    write_json_atomic(meta, result)
+    if result["status"] == "skipped":
+        done.unlink(missing_ok=True)
+        return raw, cached
+    return refitted, save_checkpoint(done, spec, outputs)
+
+
+def _analyze(cfg, tree_files, working_final, mapping, summary):
     out = cfg.output_dir
+    cons_dir = out / "diagnostics" / "consensus"
+    single_dir = out / "diagnostics" / "single_tree"
+    if len(tree_files) >= 2:
+        for key, target, directory, kind in (
+            ("diagnostics_consensus", working_final, cons_dir, "ebc"),
+            ("diagnostics_single_tree", tree_files[0], single_dir, "sh"),
+        ):
+            summary[key] = run_diagnostics(target, tree_files, out_dir=directory, support_kind=kind,
+                                           threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag)
+            if mapping:
+                _restore_diagnostics(directory, mapping)
+        summary["itol"] = export_itol_annotations(cons_dir, out / "itol",
+                                                  n_leaves=summary["output_tree_leaves"], support_kind="ebc")
+    if cfg.taxonomy_path:
+        tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
+        summary["taxonomy"] = evaluate_taxonomy_multi_rank(
+            working_final, tax, tax_col="all", replicate_trees=tree_files, out_dir=out / "taxonomy",
+            threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag,
+        )
+    report = generate_markdown_report(summary, out / "report.md",
+                                      diag_dir=cons_dir if len(tree_files) >= 2 else None,
+                                      single_diag_dir=single_dir if len(tree_files) >= 2 else None)
+    summary["report_md"] = str(report)
+
+
+def run_pipeline(cfg: RunConfig) -> Dict:
+    """Execute the workflow and validate each reusable stage against the current inputs."""
+    if cfg.tools.errors:
+        raise ValueError(", ".join(cfg.tools.errors.values()))
+    if cfg.tree_engine not in {"superfasttree", "veryfasttree"}:
+        raise ValueError("Use superfasttree or veryfasttree as the tree engine")
+    if cfg.msa_inputs is not None:
+        if cfg.until in ("qc", "align"):
+            raise ValueError(f"--msa skips QC and alignment. Cannot use --until {cfg.until}.")
+        if cfg.dedup or cfg.sanitize_ids != "auto":
+            raise ValueError("--dedup and --sanitize-ids require unaligned FASTA input")
+        inputs = _resolve_msa_inputs(cfg.msa_inputs)
+        reps = []
+    else:
+        if not cfg.input_fasta or cfg.replicates < 1:
+            raise ValueError("Provide input FASTA and a positive replicate count")
+        inputs = [cfg.input_fasta]
+        reps = stratified_replicates(cfg.replicates)
+    if not math.isfinite(cfg.max_gap_fraction) or cfg.max_gap_fraction < 0:
+        raise ValueError("--max-gap must be finite and nonnegative")
+    out = cfg.output_dir
+    for src in inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else []):
+        if src.resolve() in {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "report.md", "work/run_config.json")}:
+            raise ValueError(f"Pipeline output would overwrite input {src}")
     work = out / "work"
     work.mkdir(parents=True, exist_ok=True)
-    reps = stratified_replicates(cfg.replicates)
+    _prepare_run(cfg, inputs, reps)
+    summary = {"n_replicates": len(inputs) if cfg.msa_inputs else len(reps)}
+    mapping = {}
+    cached_trees = {}
 
-    write_json_atomic(
-        work / "run_config.json",
-        {
-            "input_fasta": str(cfg.input_fasta) if cfg.input_fasta else None,
-            "msa_inputs": [str(p) for p in cfg.msa_inputs] if cfg.msa_inputs else None,
-            "output_dir": str(cfg.output_dir),
-            "replicates": [asdict(r) for r in reps],
-            "until": cfg.until,
-            "msa_mode": cfg.msa_mode,
-            "max_gap_fraction": cfg.max_gap_fraction,
-            "sanitize_ids": cfg.sanitize_ids,
-            "dedup": cfg.dedup,
-            "tree_engine": cfg.tree_engine,
-            "tree_model": cfg.tree_model,
-            "tree_gamma": cfg.tree_gamma,
-            "double_precision": cfg.double_precision,
-            "tree_ext": cfg.tree_ext,
-            "gpus": cfg.gpus,
-            "threads": cfg.threads,
-            "workers": cfg.workers,
-            "use_shm": cfg.use_shm,
-            "strict_binary": cfg.strict_binary,
-            "collapse_exact": cfg.collapse_exact,
-            "collapse_proj": cfg.collapse_proj,
-            "refit_branch_lengths": cfg.refit_branch_lengths,
-            "keep_work": cfg.keep_work,
-            "force": cfg.force,
-            "tools": cfg.tools.as_dict(),
-        },
-    )
-
-    summary: Dict = {}
-    id_map_tsv: Optional[Path] = None
-    alphabet: str = "protein"
-
-    if cfg.msa_inputs:
-        trimmed_files = _resolve_msa_inputs(cfg.msa_inputs)
-        alphabet = detect_msa_alphabet(trimmed_files[0], zstd_bin=cfg.tools.zstd)
-        summary["alphabet"] = alphabet
-    else:
-        assert cfg.input_fasta is not None
-        qc_res = run_input_qc(
-            cfg.input_fasta,
-            work / "qc",
-            sanitize_ids=cfg.sanitize_ids,
-            dedup=cfg.dedup,
-            zstd_bin=cfg.tools.zstd,
-            force=cfg.force,
-        )
-        summary["qc"] = qc_res
-        alphabet = qc_res["alphabet"]
-        if qc_res.get("id_map_tsv"):
-            id_map_tsv = Path(qc_res["id_map_tsv"])
-        if cfg.until == "qc":
-            return summary
-
-        effective_fa = Path(qc_res["effective_fasta"])
-        msa_files = run_msa_ensemble(effective_fa, work / "msa" / "raw", reps, cfg)
-        if cfg.until == "align":
-            summary["msa_files"] = [str(p) for p in msa_files]
-            return summary
-
-        trimmed_files = run_msa_trimming(msa_files, work / "msa" / "trimmed", cfg)
-        if not cfg.keep_work:
-            for raw_msa in msa_files:
-                raw_msa.unlink(missing_ok=True)
-        if cfg.until == "trim":
-            summary["trimmed_files"] = [str(p) for p in trimmed_files]
-            return summary
-
-    tree_files = run_tree_ensemble(trimmed_files, work / "trees", cfg, alphabet=alphabet)
-    if cfg.until == "tree":
-        summary["tree_files"] = [str(p) for p in tree_files]
-        return summary
-
-    consensus_raw_nwk = work / "consensus_raw.nwk"
-    consensus_nwk = out / "superphylo.nwk"
-    summary["supermre"] = build_consensus(
-        tree_files,
-        consensus_raw_nwk,
-        supermre_bin=cfg.tools.supermre,
-        threads=cfg.threads,
-        stats_json=work / "supermre_stats.json",
-        edge_table=work / "supermre_edges.tsv",
-        strict_binary=cfg.strict_binary,
-        collapse_exact=cfg.collapse_exact,
-        collapse_proj=cfg.collapse_proj,
-    )
-
-    working_final = consensus_raw_nwk
-    if cfg.refit_branch_lengths:
-        tree_bin = cfg.tools.superfasttree if cfg.tree_engine == "superfasttree" else cfg.tools.veryfasttree
-        if tree_bin is None:
-            raise FileNotFoundError(f"Tree binary for engine '{cfg.tree_engine}' not found.")
-        gpu_ids = parse_gpu_ids(cfg.gpus)
-        refit_nwk = work / "consensus_mllen_ebc.nwk"
-        summary["refit"] = refit_branch_lengths(
-            consensus_raw_nwk,
-            trimmed_files[0],
-            refit_nwk,
-            tree_bin=tree_bin,
-            model=cfg.tree_model,
-            alphabet=alphabet,
-            gamma=cfg.tree_gamma,
-            double_precision=cfg.double_precision,
-            threads=cfg.threads,
-            ext=None if cfg.tree_ext == "AUTO" else cfg.tree_ext,
-            gpu_id=gpu_ids[0] if gpu_ids else None,
-            diag_bin=cfg.tools.superphylo_diag,
-            zstd_bin=cfg.tools.zstd,
-            use_shm=cfg.use_shm,
-        )
-        working_final = refit_nwk
-
-    if id_map_tsv is not None and id_map_tsv.is_file():
-        n_restored = restore_leaf_ids(working_final, id_map_tsv, consensus_nwk)
-        summary["restored_leaf_ids"] = n_restored
-    else:
-        shutil.copyfile(working_final, consensus_nwk)
-
-    summary["output_tree"] = str(consensus_nwk)
-    if cfg.until == "supermre":
+    def finish() -> Dict:
         write_json_atomic(out / "summary.json", summary)
         return summary
 
-    # Stage 6: Downstream diagnostics, iTOL annotations, multi-rank taxonomy, and Markdown report
-    cons_diag_dir = out / "diagnostics" / "consensus"
-    single_diag_dir = out / "diagnostics" / "single_tree"
-    diag_target = working_final if id_map_tsv is not None else consensus_nwk
-
-    if len(tree_files) >= 2:
-        summary["diagnostics_consensus"] = run_diagnostics(
-            diag_target,
-            tree_files,
-            out_dir=cons_diag_dir,
-            threads=cfg.threads,
-            diag_bin=cfg.tools.superphylo_diag,
-        )
-        summary["diagnostics_single_tree"] = run_diagnostics(
-            tree_files[0],
-            tree_files,
-            out_dir=single_diag_dir,
-            threads=cfg.threads,
-            diag_bin=cfg.tools.superphylo_diag,
-        )
-        n_leaves = summary["diagnostics_consensus"]["n_leaves"]
-        itol_exports = export_itol_annotations(cons_diag_dir, out / "itol", n_leaves=n_leaves)
-        if itol_exports:
-            summary["itol"] = itol_exports
+    if cfg.msa_inputs:
+        alphabet = cfg.alphabet
+        if alphabet == "auto":
+            detected = {detect_msa_alphabet(path, zstd_bin=cfg.tools.zstd) for path in inputs}
+            if len(detected) != 1:
+                raise ValueError("MSA alphabets disagree. Check the inputs or specify --alphabet.")
+            alphabet = detected.pop()
+        if cfg.until != "trim":
+            build_model_flags(cfg.tree_model, alphabet)
+        summary["alphabet"] = alphabet
+        log_progress(f"Using {len(inputs)} supplied alignments ({alphabet})", quiet=cfg.quiet)
+        from_trim = cfg.max_gap_fraction < 1.0
+        trimmed = run_msa_trimming(inputs, work / "msa" / "trimmed", cfg) if from_trim else inputs
     else:
-        summary["topology"] = inspect_tree(consensus_nwk)
+        log_progress(f"[1/6 QC] Inspecting {cfg.input_fasta}", quiet=cfg.quiet)
+        qc = run_input_qc(cfg.input_fasta, work / "qc", sanitize_ids=cfg.sanitize_ids,
+                          dedup=cfg.dedup, zstd_bin=cfg.tools.zstd, force=cfg.force,
+                          msa_mode=cfg.msa_mode, alphabet=cfg.alphabet)
+        alphabet = qc["alphabet"]
+        dropped = qc["n_dedup_dropped"]
+        count = qc["n_sequences"] - dropped
+        summary.update(qc=qc, alphabet=alphabet, input_sequences=qc["n_sequences"],
+                       representative_sequences=count, duplicate_sequences_removed=dropped,
+                       leaf_set="representatives" if cfg.dedup else "all")
+        if dropped:
+            log_progress(f"--dedup removed {dropped} duplicate sequences. The tree will contain "
+                         f"{count} representative leaves. See {qc['dedup_map_tsv']}.", quiet=cfg.quiet)
+        if qc["id_map_tsv"]:
+            with Path(qc["id_map_tsv"]).open(encoding="utf-8") as f:
+                next(f)
+                mapping = dict(line.rstrip("\r\n").split("\t", 1) for line in f)
+        if cfg.until == "qc":
+            return finish()
+        if cfg.until not in ("align", "trim"):
+            build_model_flags(cfg.tree_model, alphabet)
+        log_progress(f"[2/6 MSA] Checking {len(reps)} replicates", quiet=cfg.quiet)
+        trimmed, cached_trees = _align_and_trim(cfg, reps, qc, work)
+        from_trim = True
+        if cfg.until == "align":
+            summary["msa_files"] = [str(p) for p in trimmed]
+            return finish()
 
-    if cfg.taxonomy_path is not None:
-        rep_for_tax = None if id_map_tsv is not None else tree_files
-        summary["taxonomy"] = evaluate_taxonomy_multi_rank(
-            consensus_nwk,
-            cfg.taxonomy_path,
-            tax_col="all",
-            replicate_trees=rep_for_tax,
-            out_dir=out / "taxonomy",
-            threads=cfg.threads,
-            diag_bin=cfg.tools.superphylo_diag,
-        )
+    summary["trimmed_files"] = [str(p) for p in trimmed]
+    if cfg.until == "trim":
+        return finish()
 
-    report_md = generate_markdown_report(
-        summary,
-        out / "report.md",
-        diag_dir=cons_diag_dir if cons_diag_dir.is_dir() else None,
-        single_diag_dir=single_diag_dir if single_diag_dir.is_dir() else None,
-    )
-    summary["report_md"] = str(report_md)
-    write_json_atomic(out / "summary.json", summary)
+    log_progress(f"[4/6 Tree] Checking {summary['n_replicates']} trees ({cfg.tree_engine})", quiet=cfg.quiet)
+    tree_files = (run_tree_ensemble(trimmed, work / "trees", cfg, alphabet=alphabet, from_trim=from_trim)
+                  if trimmed else [])
+    if cached_trees:
+        cached_trees.update((p.stem, p) for p in tree_files)
+        tree_files = [cached_trees[r.name] for r in reps]
+    summary["tree_files"] = [str(p) for p in tree_files]
+    if cfg.until == "tree":
+        return finish()
+
+    log_progress("[5/6 SuperMRE] Checking consensus and branch lengths", quiet=cfg.quiet)
+    working_final, parent = _consensus(cfg, tree_files, trimmed, alphabet, work, summary)
+    final = out / "superphylo.nwk"
+    if mapping:
+        restored = restore_leaf_ids(working_final, Path(summary["qc"]["id_map_tsv"]), final)
+        if restored != len(mapping) or build_leaf_hash_map(final)[0].keys() != set(mapping.values()):
+            raise RuntimeError("Restored Newick leaf IDs do not match the input representatives")
+        summary["restored_leaf_ids"] = restored
+    else:
+        shutil.copyfile(working_final, final)
+    summary["output_tree"] = str(final)
+    summary["topology"] = inspect_tree(final)
+    leaves = summary["topology"]["n_leaves"]
+    summary["output_tree_leaves"] = leaves
+    if cfg.msa_inputs:
+        summary.update(input_sequences=leaves, representative_sequences=leaves,
+                       duplicate_sequences_removed=0, leaf_set="all")
+    if leaves != summary["representative_sequences"]:
+        raise RuntimeError(f"Expected {summary['representative_sequences']} output leaves, found {leaves}")
+    if cfg.until == "supermre":
+        return finish()
+
+    log_progress("[6/6 Analyze] Checking diagnostics, taxonomy and report", quiet=cfg.quiet)
+    sources = [recorded_input(parent), file_record(final)]
+    if mapping:
+        sources.append(file_record(Path(summary["qc"]["id_map_tsv"])))
+    if cfg.taxonomy_path:
+        sources.append(file_record(cfg.taxonomy_path))
+    engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
+    spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
+                      refit=summary.get("refit", {}).get("status"), leaf_set=summary["leaf_set"])
+    done = work / "analyze.done.json"
+    summary_path = out / "summary.json"
+    outputs = [summary_path, out / "report.md"]
+
+    def analysis_outputs():
+        files = list(outputs)
+        for folder in ("diagnostics", "itol", "taxonomy"):
+            files.extend(sorted(p for p in (out / folder).rglob("*") if p.is_file()))
+        return files
+
+    if not cfg.force and load_checkpoint(done, spec, analysis_outputs()):
+        previous = read_json(summary_path)
+        if previous.get("trimmed_files") == summary["trimmed_files"]:
+            return previous
+    _analyze(cfg, tree_files, working_final, mapping, summary)
+    finish()
+    save_checkpoint(done, spec, analysis_outputs())
     return summary

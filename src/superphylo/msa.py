@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
 
 from .config import ReplicateSpec, RunConfig, parse_gpu_ids
-from .runner import run_command, write_json_atomic
+from .runner import file_record, load_checkpoint, log_progress, run_command, save_checkpoint, stage_spec
+
+
+def msa_spec(source: dict, rep: ReplicateSpec, cfg: RunConfig, alphabet: str) -> dict:
+    return stage_spec("msa", [source], cfg.tools.identity("supermuscle"),
+                      msa_mode=cfg.msa_mode, alphabet=alphabet, requested_alphabet=cfg.alphabet,
+                      perm=rep.perm, perturb=rep.perturb,
+                      threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus),
+                      gpu=bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA")
 
 
 def run_msa_ensemble(
@@ -17,28 +26,40 @@ def run_msa_ensemble(
     out_dir: Path,
     replicates: List[ReplicateSpec],
     cfg: RunConfig,
+    *,
+    qc_fingerprint: Optional[str] = None,
+    alphabet: Optional[str] = None,
 ) -> List[Path]:
     """Generate stratified perturbation MSAs using external SuperMUSCLE."""
-    binary = cfg.tools.supermuscle
-    if binary is None or not binary.is_file():
-        raise FileNotFoundError(
-            "SuperMUSCLE binary not found. Set SUPERPHYLO_SUPERMUSCLE or place it on PATH."
-        )
+    request_gpu = bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA"
+    binary = cfg.tools.require("supermuscle", gpu=request_gpu)
+    alphabet = alphabet or cfg.alphabet
+    source = file_record(input_fasta)
+    if qc_fingerprint:
+        source["upstream"] = qc_fingerprint
     out_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = cfg.output_dir / "work" / "logs" / "msa"
     gpu_ids = parse_gpu_ids(cfg.gpus)
     gpu_pool: Optional["queue.Queue[str]"] = None
     if gpu_ids:
         gpu_pool = queue.Queue()
         for gid in gpu_ids:
             gpu_pool.put(gid)
-        max_workers = len(gpu_ids)
-    else:
-        max_workers = max(1, cfg.workers)
+
+    total = len(replicates)
+    max_workers = cfg.effective_workers(total)
+    done_counter = [0]
+    counter_lock = threading.Lock()
 
     def align_one(rep: ReplicateSpec) -> Path:
         out_afa = out_dir / f"{rep.name}.afa"
         done_json = out_dir / f"{rep.name}.msa.done.json"
-        if not cfg.force and out_afa.is_file() and out_afa.stat().st_size > 0 and done_json.is_file():
+        spec = msa_spec(source, rep, cfg, alphabet)
+        if not cfg.force and load_checkpoint(done_json, spec, [out_afa]):
+            with counter_lock:
+                done_counter[0] += 1
+                idx = done_counter[0]
+            log_progress(f"[2/6 MSA] {idx}/{total} {rep.name} (cached)", quiet=cfg.quiet)
             return out_afa
 
         gpu_id: Optional[str] = None
@@ -46,6 +67,7 @@ def run_msa_ensemble(
             gpu_id = gpu_pool.get()
         try:
             tmp_afa = out_dir / f"{rep.name}.afa.tmp"
+            tmp_afa.unlink(missing_ok=True)
             cmd = [
                 str(binary),
                 f"-{cfg.msa_mode}",
@@ -59,23 +81,37 @@ def run_msa_ensemble(
                 "-perturb",
                 str(rep.perturb),
             ]
+            if cfg.msa_mode == "super5" and alphabet != "auto":
+                cmd.append("-nt" if alphabet == "nucleotide" else "-amino")
+            if request_gpu:
+                cmd.append("-gpu")
+
             env = os.environ.copy()
             env["OMP_NUM_THREADS"] = str(cfg.threads)
             if gpu_id is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu_id
 
-            res = run_command(cmd, env=env, check=True)
+            res = run_command(cmd, env=env, check=True, log_file=log_dir / f"{rep.name}.log")
             tmp_afa.replace(out_afa)
-            write_json_atomic(
-                done_json,
-                {
+            save_checkpoint(
+                done_json, spec, [out_afa],
+                **{
                     "replicate": rep.name,
                     "perm": rep.perm,
                     "perturb": rep.perturb,
                     "gpu": gpu_id,
+                    "gpu_flag": request_gpu,
                     "wall_seconds": round(res.wall_seconds, 4),
                     "msa_path": str(out_afa),
                 },
+            )
+            with counter_lock:
+                done_counter[0] += 1
+                idx = done_counter[0]
+            gpu_note = f" gpu={gpu_id}" if gpu_id is not None else (" gpu=auto" if request_gpu else "")
+            log_progress(
+                f"[2/6 MSA] {idx}/{total} {rep.name} done in {res.wall_seconds:.1f}s{gpu_note}",
+                quiet=cfg.quiet,
             )
             return out_afa
         finally:

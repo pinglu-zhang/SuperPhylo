@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "superphylo"
-version = "0.2.0"
+version = "1.0.0"
 description = "End-to-end perturbation-ensemble phylogenetic inference, SuperMRE consensus, and large-scale phylogenetic analysis"
 readme = "README.md"
 requires-python = ">=3.9"

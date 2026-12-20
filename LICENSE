@@ -1,18 +1,6 @@
-
-superFastTree -- high-performance phylogenetic tree inference for ultra-large alignments
-    (Modified version derived from VeryFastTree 4.0.5 and FastTree-2, 2026)
-
-Based on VeryFastTree:
-    César P. Pomar: https://citius.usc.es/v/cesar-alfredo-pineiro-pomar
-    Juan C. Pichel: https://citius.usc.es/v/juan-carlos-pichel-campos
-
-Based on FastTree:
-    Morgan N. Price: http://www.microbesonline.org/fasttree/
-
-Copyright (C) 2008-2015 The Regents of the University of California
-Copyright (C) 2018-2019 Universidade de Santiago de Compostela
-Copyright (C) 2026 superFastTree Contributors
-
+SuperPhylo -- perturbation-ensemble phylogenetic inference, consensus and diagnostics
+Copyright (C) 2026 SuperPhylo contributors
+SPDX-License-Identifier: GPL-3.0-or-later
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007

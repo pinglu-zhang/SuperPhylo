@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..config import ToolPaths
-from ..consensus import _parse_newick_full
-from ..runner import run_command, write_json_atomic
-from .topology import build_leaf_hash_map, extract_splits
+from ..runner import parse_native_json, run_command, write_json_atomic
+from .topology import build_leaf_hash_map, extract_splits, parse_newick_full
 
 TRAFFIC_LIGHT_COLORS = {
     "GOLD": "#1B7837",        # Deep forest green: EBC >= 90% & SH >= 90%
@@ -36,6 +35,7 @@ def _diagnose_python_fallback(
     rep_trees: List[Path],
     out_dir: Optional[Path],
     *,
+    support_kind: str = "sh",
     mid_frac: float = 0.01,
     deep_frac: float = 0.05,
     sh_red: float = 0.95,
@@ -43,9 +43,9 @@ def _diagnose_python_fallback(
     ebc_green: float = 0.90,
     sh_gold: float = 0.90,
 ) -> Dict:
-    """Pure-Python depth-stratified EBC vs SH diagnostic fallback (matches C++ schema)."""
+    """Pure-Python depth-stratified EBC vs SH diagnostic fallback without transfer distances."""
     hmap, h_all, n_leaves = build_leaf_hash_map(target_nwk)
-    root, children, labels, supports, lengths = _parse_newick_full(target_nwk)
+    root, children, labels, supports, lengths = parse_newick_full(target_nwk)
 
     order: List[int] = []
     st = [root]
@@ -84,7 +84,7 @@ def _diagnose_python_fallback(
             first_leaf[u] = fl
             last_leaf[u] = ll
             if u != root:
-                sv = _parse_float(supports[u])
+                sv = _parse_float(supports[u]) if support_kind == "sh" else -1.0
                 raw_sups[u] = sv
                 if sv > max_sup:
                     max_sup = sv
@@ -170,7 +170,7 @@ def _diagnose_python_fallback(
             ts["red_sh"] += 1
         else:
             ts["unsupported"] += 1
-        if sh >= sh_red:
+        if has_sh and sh >= sh_red:
             ts["sh_ge_95"] += 1
             if ebc < ebc_red:
                 ts["sh_ge_95_red"] += 1
@@ -217,6 +217,7 @@ def _diagnose_python_fallback(
         "n_leaves": n_leaves,
         "n_replicates": r,
         "n_target_splits": len(splits),
+        "support_kind": support_kind,
         "thresholds": {
             "mid_frac": mid_frac,
             "deep_frac": deep_frac,
@@ -227,6 +228,9 @@ def _diagnose_python_fallback(
         },
         "tiers": tiers_out,
         "backend": "python",
+        "compute_tbe": False,
+        "unavailable_metrics": ["pert_tbe", "pert_tbe_tol", "mean_transfer", "rogue_taxa",
+                                "tbe_evaluated", "tbe_true_conflict"],
     }
 
     if out_dir is not None:
@@ -265,6 +269,7 @@ def run_diagnostics(
     rep_trees: List[Path],
     out_dir: Optional[Path] = None,
     *,
+    support_kind: str = "sh",
     mid_frac: float = 0.01,
     deep_frac: float = 0.05,
     sh_red: float = 0.95,
@@ -276,6 +281,8 @@ def run_diagnostics(
     diag_bin: Optional[Path] = None,
 ) -> Dict:
     """Run depth-stratified EBC vs SH (+ Perturbation-TBE) diagnostics using C++ kernel or Python fallback."""
+    if support_kind not in {"sh", "ebc", "bootstrap", "unknown"}:
+        raise ValueError("Invalid support kind. Use sh, ebc, bootstrap or unknown.")
     if not rep_trees:
         raise ValueError("run_diagnostics requires at least 1 replicate tree.")
     binary = diag_bin or ToolPaths.discover().superphylo_diag
@@ -283,20 +290,21 @@ def run_diagnostics(
         cmd = [
             str(binary),
             "diagnose",
+            "--support-kind", support_kind,
             "--tree",
             str(target_nwk),
             "--mid-frac",
-            f"{mid_frac:.6f}",
+            str(mid_frac),
             "--deep-frac",
-            f"{deep_frac:.6f}",
+            str(deep_frac),
             "--sh-red",
-            f"{sh_red:.4f}",
+            str(sh_red),
             "--ebc-red",
-            f"{ebc_red:.4f}",
+            str(ebc_red),
             "--ebc-green",
-            f"{ebc_green:.4f}",
+            str(ebc_green),
             "--sh-gold",
-            f"{sh_gold:.4f}",
+            str(sh_gold),
         ]
         if not compute_tbe:
             cmd.append("--no-tbe")
@@ -310,7 +318,7 @@ def run_diagnostics(
         else:
             cmd += ["--replicates"] + [str(p) for p in rep_trees]
         res = run_command(cmd, check=True)
-        summary = json.loads(res.stdout.strip().splitlines()[-1])
+        summary = parse_native_json(res.stdout)
         summary["backend"] = "cpp"
         return summary
 
@@ -318,6 +326,7 @@ def run_diagnostics(
         target_nwk,
         rep_trees,
         out_dir,
+        support_kind=support_kind,
         mid_frac=mid_frac,
         deep_frac=deep_frac,
         sh_red=sh_red,
@@ -333,6 +342,7 @@ def export_itol_annotations(
     *,
     n_leaves: int,
     scope: str = "auto",
+    support_kind: Optional[str] = None,
 ) -> Dict[str, str]:
     """Generate drag-and-drop iTOL v5 annotation files from `edges_diagnostics.tsv` & `rogue_taxa.tsv`."""
     edges_tsv = diag_dir / "edges_diagnostics.tsv"
@@ -342,6 +352,13 @@ def export_itol_annotations(
     eff_scope = ("mid_deep_and_red" if n_leaves > 2000 else "all") if scope == "auto" else scope
 
     exported: Dict[str, str] = {}
+    meta_path = diag_dir / "diagnostics_summary.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    kind = support_kind or meta.get("support_kind", "sh")
+    header = f"# SuperPhylo support_kind={kind}"
+    thresholds = meta.get("thresholds", {})
+    legend = "# " + " ".join(f"{k}={v:g}" for k, v in thresholds.items()
+                              if kind == "sh" or not k.startswith("sh_"))
 
     # 1. TREE_COLORS: branch color by traffic light (Gold / Green / Yellow / Red-SH / Unsupported)
     color_path = itol_dir / "itol_traffic_light.txt"
@@ -350,8 +367,8 @@ def export_itol_annotations(
         "TREE_COLORS",
         "SEPARATOR TAB",
         "DATA",
-        "# SuperPhylo calibrated traffic-light branch annotations",
-        "# GOLD (#1B7837): EBC>=90% & SH>=90% | GREEN (#5AAE61): EBC>=90% | YELLOW (#E6AB02): 20%-90% | RED_SH (#D73027): SH>=95% & EBC<20%",
+        header,
+        legend,
     ]
     label_lines = [
         "DATASET_TEXT",
@@ -361,6 +378,7 @@ def export_itol_annotations(
         "MARGIN\t0",
         "SHOW_INTERNAL\t1",
         "DATA",
+        header,
     ]
     n_colored = 0
     n_labeled = 0
@@ -377,12 +395,13 @@ def export_itol_annotations(
                 continue
             col = TRAFFIC_LIGHT_COLORS.get(light, "#999999")
             width = "3" if (light == "RED_SH" and tier in ("mid", "deep")) else ("2" if tier == "deep" else "1")
-            node_spec = f"{la}|{lb}"
+            separator = "---" if "|" in la or "|" in lb else "|"
+            node_spec = f"{la}{separator}{lb}"
             color_lines.append(f"{node_spec}\tbranch\t{col}\tnormal\t{width}")
             n_colored += 1
             if tier in ("mid", "deep") or light == "RED_SH":
                 ebc_pct = float(row["ebc"]) * 100.0
-                sh_val = float(row["sh_support"])
+                sh_val = float(row["sh_support"]) if kind == "sh" else -1.0
                 tag = f"EBC={ebc_pct:.0f}%" if sh_val < 0 else f"EBC={ebc_pct:.0f}%/SH={sh_val*100:.0f}%"
                 if light == "RED_SH":
                     tag = "RED:" + tag
@@ -397,7 +416,7 @@ def export_itol_annotations(
 
     # 2. DATASET_SIMPLEBAR: Top rogue taxa transfer hits
     rogue_tsv = diag_dir / "rogue_taxa.tsv"
-    if rogue_tsv.is_file():
+    if meta.get("compute_tbe", True) and rogue_tsv.is_file():
         rogue_lines = [
             "DATASET_SIMPLEBAR",
             "SEPARATOR TAB",
@@ -405,6 +424,7 @@ def export_itol_annotations(
             "COLOR\t#D95F02",
             "WIDTH\t120",
             "DATA",
+            header,
         ]
         n_rog = 0
         with rogue_tsv.open("r", encoding="utf-8", errors="replace") as fh:

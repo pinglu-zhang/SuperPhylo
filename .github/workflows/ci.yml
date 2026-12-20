@@ -1,0 +1,85 @@
+name: ci_linux_x86
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gcc11:
+    name: GCC 11 CPU build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check the CPU CLI with GCC 11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-11
+          make -j"$(nproc)" CXX=g++-11
+          ./bin/supermre --version
+          ./bin/superphylo-diag --version
+          PYTHONPATH=src:tests python3 -m unittest test_smoke.SuperPhyloTestSuite.test_native_args_help_and_taxonomy_length
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11"]
+    name: Linux x86_64 (C++17, Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build native C++17 engines (-Werror, PORTABLE=1)
+        run: |
+          make PORTABLE=1 CXXFLAGS="-O3 -std=c++17 -fopenmp -march=x86-64-v3 -Wall -Wextra -Werror"
+          ./bin/supermre --version
+          ./bin/superphylo-diag --version
+
+      - name: Install Python CLI and run unit tests
+        run: |
+          pip install -e .
+          superphylo --version
+          superphylo check
+          make install PREFIX="$RUNNER_TEMP/phy"
+          "$RUNNER_TEMP/phy/bin/supermre" --version
+          "$RUNNER_TEMP/phy/bin/superphylo-diag" --version
+          PYTHONPATH=tests python3 -m unittest test_smoke.SuperPhyloTestSuite.test_default_p25_matches_config
+          python3 -m unittest discover -s tests -v
+
+      - name: End-to-end smoke demo on examples/toy_20seq
+        run: |
+          ./bin/supermre /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
+          superphylo analyze \
+            --tree examples/toy_20seq/trees/rep_0.nwk \
+            --replicates examples/toy_20seq/trees/rep_*.nwk \
+            --tax examples/toy_20seq/taxonomy.tsv \
+            --truth examples/toy_20seq/truth.nwk \
+            --convergence \
+            -o /tmp/toy_demo_out
+          test -s /tmp/toy_demo_out/report.md
+          test -s /tmp/toy_demo_out/summary.json
+          test -s /tmp/toy_demo_out/itol/itol_traffic_light.txt
+          test -s /tmp/toy_demo_out/convergence.tsv
+
+      - name: Upload native binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: superphylo-native-linux-x86_64-${{ matrix.python }}
+          path: |
+            bin/supermre
+            bin/superphylo-diag

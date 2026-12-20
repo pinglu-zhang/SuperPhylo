@@ -1,89 +1,74 @@
-# SuperPhylo Architecture & Module Design
+# SuperPhylo Architecture & Module Design (`v1.0.0`)
 
 ## 1. Design Principles
 
 1. **Clean Separation of Engines vs. Framework**:
-   - Alignment (`SuperMUSCLE`) and ML tree search (`SuperFastTree` / `VeryFastTree`) live in their own dedicated repositories and are invoked via clean, configurable CLI adapters.
-   - `SuperPhylo` owns everything around them: input QC, perturbation ensemble generation, MSA trimming, multi-GPU/multi-CPU replicate scheduling, **native C++17 SuperMRE consensus**, branch-length refitting, ensemble uncertainty/rogue analysis, taxonomic evaluation, and reproducible reporting.
-2. **Scale-Free Performance (`10^2` to `5×10^5+` Taxa)**:
-   - Computationally heavy per-leaf / per-column operations (`supermre`, streaming MSA trimming, 128-bit split evaluation) live in standalone C++17 + OpenMP binaries under `cpp/`.
-   - Large intermediate alignments are stored compressed (`.afa.zst`) and staged in `/dev/shm` only during active compute.
-3. **Resumable, Auditable, Paper-Grade Execution**:
-   - Every replicate produces an atomic completion marker (`done.ok` / `*.json`) recording wall time, peak RSS, GPU VRAM, input/output SHA-256 hashes, and Gamma20 LogLk.
-   - Re-running any stage automatically skips completed replicates.
-4. **Zero Overfitting & Parameter Discipline**:
-   - The core `supermre` binary has zero dataset-specific heuristics and zero CLI tuning knobs (`supermre <out.nwk> <tree1.nwk> ...`).
+   - Alignment ([SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE)) and ML tree search ([superFastTree](https://github.com/pinglu-zhang/SuperFastTree) / `VeryFastTree`) live in their own dedicated repositories and are invoked via clean, logged CLI adapters.
+   - `SuperPhylo` owns everything around them: input QC & reversible ID sanitization, stratified perturbation MSA scheduling, streaming alignment trimming, multi-GPU / multi-worker replicate execution, **native C++17 `SuperMRE` (`Proj20`) consensus**, EBC-preserving ML branch-length refitting, **native C++17 depth-stratified diagnostics & Perturbation-TBE rogue detection**, multi-rank taxonomic clade anatomy, iTOL v5 export, and Markdown/JSON reporting.
+2. **Native tools and Python fallbacks**
+   - The Python 3.9+ package uses the standard library. Consensus and convergence require `supermre`. Native transfer diagnostics require `superphylo-diag`. The Python fallback reports unavailable metrics. A full FASTA run also needs SuperMUSCLE and a tree engine. Reading `.zst` files requires the zstd CLI.
+   - The default SuperPhylo Make and CMake builds use the compiler’s target. `PORTABLE=1` or `-DPORTABLE=ON` adds `-march=x86-64-v3`, which requires a compatible CPU.
+   - Raw alignments are `work/msa/raw/<rep>.afa` and are removed after trimming unless retained. Compressed supplied alignments can be staged in shared memory or on disk.
+3. **Checkpoints and logging**
+   - Every replicate produces an atomic completion marker (`.json`) recording wall time and parameters, while engine `stderr` is archived under `work/logs/`.
+   - Reuse requires matching stage options, input and engine identities and output hashes. QC, alignment and tree checkpoints include alignment mode and alphabet.
+   - Stage progress goes strictly to `stderr`; final structured JSON goes strictly to `stdout`.
 
 ---
 
-## 2. Six-Stage Pipeline Specification
+## 2. Native C++17 + OpenMP Kernels (`cpp/`)
 
-### Stage 1: Input QC & Preparation (`src/superphylo/qc.py`)
-- Validates FASTA formatting, detects alphabet (`protein` / `nucleotide`), checks duplicate or Newick-unsafe sequence IDs, and reports sequence length & ambiguity distributions.
-- Optional exact-sequence deduplication (`dedup_map.tsv`) with lossless re-expansion or grafting onto the final tree when desired.
+### `cpp/supermre.cpp` (`bin/supermre`)
+Landmark-guided Tree-Median Extended Majority-Rule Consensus (`SuperMRE`):
+1. Parses arbitrary-degree unrooted Newick replicate trees in parallel (validating consistent taxon sets across replicates), preserving local support `s_e` and branch length `l_e`.
+2. Computes scale-free branch evidence `w_e = s_e · l_e / (l_e + median_l)`.
+3. Locks the exact strict-majority (`> R/2`) backbone.
+4. Resolves remaining polytomies via root-independent metric tree-median projection + landmark stable-clade projection with modal attachment reconstruction (`regraft`) + greedy split-level compatible MRE.
+5. Root-invariant damping reduces the weight of a polished split using the minimum observed frequency of staying on one side among sufficiently large regrafted clades whose attachment votes cross that split. For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Phase-2 residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
 
-### Stage 2: Stratified Perturbation MSA Ensemble (`src/superphylo/msa.py`)
-- Drives external `SuperMUSCLE` (`super5` for large datasets, `align` for small/medium datasets).
-- Generates the stratified perturbation ensemble (default `K = 25`: `none_0` plus 4 guide-tree permutations `none`, `abc`, `acb`, `bca` × HMM perturbation seeds `1..6`; also supports smaller odd `K` such as `K = 13` or `K = 9`).
-- Compresses alignments with `zstd` to minimize disk footprint and optionally computes unsupervised ensemble ranking (PairCC / BLOSUM62-MaxCC) for selecting a representative MSA.
-
-### Stage 3: Streaming Alignment Trimming (`src/superphylo/trim.py` + planned `cpp/fast_trim.cpp`)
-- Filters ultra-gappy alignment columns (default `gap90`: retain columns with `< 90%` gaps) and records raw vs. kept column counts, residue retention %, and trimmed MSA SHA-256.
-- Designed for streaming zero-disk or `/dev/shm`-backed processing on 500K+ sequence MSAs.
-
-### Stage 4: Replicate ML Tree Inference (`src/superphylo/tree.py`)
-- Unified adapter for:
-  - `SuperFastTree` (`-lg -gamma -double-precision -ext CUDA` / `AVX512` / `AVX2`),
-  - `VeryFastTree` (`-lg -gamma -double-precision -ext AVX2` / `AVX512`),
-  - `FastTree` / `IQ-TREE` (optional backends).
-- Supports two execution topologies:
-  1. **Single-node multi-worker** (e.g., `8 × 16t` CPU workers with memory gates for `>= 150K` taxa),
-  2. **Shared-storage multi-GPU work-stealing** (atomic lock-directory workers across multiple GPU nodes).
-
-### Stage 5: SuperMRE Consensus & Refitting (`cpp/supermre.cpp` + `src/superphylo/consensus.py`)
-- **Core Algorithm (`cpp/supermre.cpp` — SuperMRE, Landmark-guided Tree-Median MRE)**:
-  1. Parses arbitrary-degree unrooted Newick replicate trees, preserving both local support `s_e` and evolutionary branch lengths `l_e`.
-  2. Computes scale-free branch evidence `w_e = s_e * l_e / (l_e + median_l)`.
-  3. Locks the exact strict-majority (`> R/2`) backbone.
-  4. Resolves remaining polytomies via root-independent metric tree-median projection + landmark stable-clade projection with modal attachment reconstruction (`regraft`) to prevent rogue sibling blocks from shattering deep splits + greedy split-level compatible maximum-evidence MRE.
-  5. Guarantees a strictly binary (`N - 3` internal splits) unrooted consensus tree.
-- **ML Branch-Length Refitting (optional)**:
-  - Runs `SuperFastTree -nome -mllen -intree <consensus.nwk>` (or `VeryFastTree`) on the reference/MaxCC trimmed MSA so the final consensus tree carries maximum-likelihood branch lengths and Gamma20 LogLk alongside replicate support values.
-- **Multi-Support Annotation**:
-  - Annotates branches with exact replicate frequency (`f / R`), optional transfer/projected support, and optional SH-like local support.
-
-### Stage 6: Downstream Phylogenetic & Ensemble Analysis (`src/superphylo/analysis/`)
-1. **`topology.py`**: Fast Newick parser, 128-bit XOR split hashing, normalized Robinson-Foulds (nRF) distance, polytomy inspection, and pairwise replicate tree distance matrix.
-2. **`rogue.py`**: Quantifies taxon-level and clade-level phylogenetic instability across the `R` replicate trees (identifies jumping rogue leaves and unstable deep junctions).
-3. **`convergence.py`**: Evaluates ensemble saturation across increasing replicate counts (`K = 1, 5, 9, 13, 17, 21, 25`) to verify topology stabilization.
-4. **`taxonomy.py`**: Computes taxonomic monophyly recovery and single-edge maximum clade F1 across taxonomic ranks (Phylum / Class / Order / Family / Genus / Supergroup) from standard TSV lineage tables (GTDB, RVMT, LucaProt, custom).
-5. **`benchmark.py`** (+ planned `cpp/tree_eval.cpp`): Publication-grade evaluation against reference/true trees: `TreeAcc`, `Shallow`, `Mid`, `Deep`, `Backbone`, `Boundary`, `PhylumF1`, and `MRC` precision/coverage.
-6. **`report.py`**: Generates structured `summary.json`, per-replicate & per-clade TSVs, and visualization-ready metadata tables (compatible with iTOL, ggtree, and FigTree).
+### `cpp/superphylo_diag.cpp` (`bin/superphylo-diag`)
+Unified 5-subcommand native diagnostic and utility kernel using 128-bit SplitMix64 XOR bipartition hashing:
+1. `diagnose` computes exact EBC and depth tiers. Native TBE defaults to 500 candidate edges and lists at most 500 rogue taxa. See [field definitions](DIAGNOSTICS.md).
+2. `taxonomy` scores unrooted clade F1. Each active batch uses up to 64 integer counters per node in addition to tree storage. Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is the first rank. `--tax-col all` selects every rank. With no header, two columns give rank `taxon` and wider tables use `rank_1`, `rank_2` and so on.
+3. **`benchmark`**: Depth-stratified Robinson-Foulds, normalized RF, Precision, Recall, and F1 against a reference tree.
+4. **`transfer-support`**: Transfers exact EBC split supports from a consensus tree onto a branch-length-refitted (`-nome -mllen`) tree in `O(N)`.
+5. **`trim`**: Two-pass `O(ncols)`-RAM streaming alignment gap-column filter.
 
 ---
 
-## 3. Standard Output Directory Layout (`superphylo run -o <out_dir>`)
+## 3. Six-Stage Pipeline Specification (`src/superphylo/`)
+
+| Stage | Module | Responsibilities |
+| :--- | :--- | :--- |
+| **1. Input QC** | `qc.py` | Streaming FASTA/gzip/zstd inspection, protein/nucleotide alphabet detection, duplicate/unsafe Newick ID detection, reversible ID sanitization (`id_map.tsv`), optional exact-sequence deduplication (`dedup_map.tsv`). |
+| **2. Stratified MSA** | `msa.py` | Runs `-super5` by default or `-align` per seed and permutation. Only Super5 receives explicit alphabet flags. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`. |
+| **3. Streaming Trim** | `trim.py` | Wraps `superphylo-diag trim` (with pure-Python fallback) for `gap90` filtering on plain, `.gz`, or `.zst` alignments. |
+| **4. Replicate ML Trees** | `tree.py` | Drives `superFastTree` / `VeryFastTree` with auto protein/DNA models (`-lg` / `-nt -gtr`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues or multi-worker CPU scheduling, `/dev/shm` staging, atomic checkpoints, and per-replicate log archiving. |
+| **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support` (preserving EBC values), and reversible original leaf-ID restoration (`restore_leaf_ids`). |
+| **6. Analysis** | `analysis/` | Diagnostics, taxonomy, reference comparisons, convergence, reports and iTOL export. Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the available count R, appending R if absent. The first tree represents K=1. `convergence.tsv` reports normalized RF distance to the full consensus. |
+
+---
+
+## 4. Repository Layout
 
 ```text
-<out_dir>/
-├── superphylo.nwk             # Final strictly binary SuperMRE tree (with optional ML branch lengths)
-├── summary.json               # Machine-readable QC, topology, ensemble, and taxonomy summary
-├── summary.html               # Single-page visual summary report (planned)
-├── itol/                      # iTOL annotation overlays (planned)
-├── analysis/                  # Per-taxon rogue scores, K-convergence, monophyly tables
-└── work/
-    ├── run_config.json        # Resolved binaries, versions, flags, replicate spec
-    ├── qc/input_qc.json       # Sequence counts, length stats, alphabet, ID checks
-    ├── msa/raw/               # Replicate MSAs (.afa.zst)
-    ├── msa/trimmed/           # Trimmed MSAs (e.g. gap90/*.afa.zst)
-    ├── trees/                 # Individual replicate ML trees (<rep>.nwk + checkpoints)
-    └── supermre_stats.json    # MRC/MRE split counts, projection rounds, elapsed_s
+SuperPhylo/
+├── cpp/
+│   ├── supermre.cpp              # Native C++17 SuperMRE (Proj20) engine
+│   └── superphylo_diag.cpp       # Native C++17 diagnose/taxonomy/benchmark/transfer-support/trim kernel
+├── src/superphylo/
+│   ├── __init__.py               # Version 1.0.0
+│   ├── cli.py                    # Unified CLI: superphylo run | analyze | check
+│   ├── config.py                 # Presets, ToolPaths discovery, RunConfig, stratified_replicates()
+│   ├── runner.py                 # Subprocess runner with log archiving, progress logging & atomic JSON
+│   ├── pipeline.py               # 6-stage orchestrator
+│   ├── qc.py / msa.py / trim.py / tree.py / consensus.py
+│   └── analysis/                 # diagnostics.py, taxonomy.py, benchmark.py, convergence.py, topology.py, rogue.py, report.py
+├── examples/toy_20seq/           # Self-contained 1-minute demo (seqs, taxonomy, truth, 6 replicate trees)
+├── docs/                         # 7 Markdown guides (README, INSTALLATION, USER_GUIDE, DIAGNOSTICS, CLI_REFERENCE, TROUBLESHOOTING, ARCHITECTURE)
+├── workflows/default_p25.json    # Reference v1.0.0 workflow specification
+├── tests/test_smoke.py           # Automated unit & end-to-end integration test suite
+├── Makefile & CMakeLists.txt     # Native build systems with PORTABLE=1 / -DPORTABLE=ON & install targets
+├── Dockerfile                    # Portable multi-stage container image
+└── .github/workflows/ci.yml      # GitHub Actions CI (-Wall -Wextra -Werror + unittest + toy demo)
 ```
-
----
-
-## 4. Implementation Roadmap
-
-- **Milestone 1 (Complete)**: Repository scaffold, build system (`Makefile` / `CMakeLists.txt` / `pyproject.toml`), core C++17 `SuperMRE` (`cpp/supermre.cpp`) engine, `superphylo` CLI & config/binary discovery, consensus wrapper, and `topology.py` core.
-- **Milestone 2**: Native C++17 `cpp/fast_trim.cpp` (streaming `gap90` trimmer) and `cpp/tree_eval.cpp` (unified 128-bit RF/depth/monophyly evaluator), plus complete `qc.py`, `msa.py`, `trim.py`, and `tree.py` drivers.
-- **Milestone 3**: Full `analysis/` suite (`rogue.py`, `convergence.py`, `taxonomy.py`, `report.py`) and end-to-end integration tests on small and large datasets.

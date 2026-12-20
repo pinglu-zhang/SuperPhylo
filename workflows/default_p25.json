@@ -1,6 +1,6 @@
 {
   "name": "stratified_p25",
-  "description": "Standard 25-replicate stratified SuperMUSCLE perturbation ensemble",
+  "description": "Default 25-replicate stratified SuperMUSCLE perturbation ensemble with Proj20 SuperMRE and depth-stratified diagnostics",
   "replicates": [
     {"name": "none_0", "perm": "none", "perturb": 0},
     {"name": "none_1", "perm": "none", "perturb": 1},
@@ -28,16 +28,34 @@
     {"name": "bca_5",  "perm": "bca",  "perturb": 5},
     {"name": "bca_6",  "perm": "bca",  "perturb": 6}
   ],
+  "msa_mode": "super5",
+  "alphabet": "auto",
+  "qc": {
+    "sanitize_ids": "auto",
+    "dedup": false
+  },
   "trim": {
     "max_gap_fraction": 0.90
   },
   "tree": {
     "engine": "superfasttree",
-    "model": "lg",
+    "model": "auto",
     "gamma": true,
     "double_precision": true
   },
   "consensus": {
+    "collapse_exact": 1,
+    "collapse_proj": 0.20,
+    "strict_binary": false,
     "refit_branch_lengths": false
+  },
+  "diagnostics": {
+    "mid_frac": 0.01,
+    "deep_frac": 0.05,
+    "sh_red": 0.95,
+    "ebc_red": 0.20,
+    "ebc_green": 0.90,
+    "sh_gold": 0.90,
+    "tbe_max_frac": 0.05
   }
 }

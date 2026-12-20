@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from . import __version__
+from .runner import engine_record
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +32,8 @@ class ReplicateSpec:
 
 def stratified_replicates(count: int = 25) -> List[ReplicateSpec]:
     """Generate stratified SuperMUSCLE perturbation replicate specifications."""
+    if count < 1:
+        raise ValueError("-k/--replicates must be at least 1")
     order = [ReplicateSpec("none_0", "none", 0)]
     for perm in ("none", "abc", "acb", "bca"):
         for seed in range(1, 7):
@@ -46,9 +53,14 @@ def stratified_replicates(count: int = 25) -> List[ReplicateSpec]:
 
 def parse_gpu_ids(gpus: Optional[str]) -> List[str]:
     """Parse a comma-separated GPU ID string (e.g. '0,1,2') into clean IDs."""
-    if not gpus:
+    if gpus is None:
         return []
-    return [g.strip() for g in gpus.split(",") if g.strip()]
+    ids = [token.strip() for token in gpus.split(",")]
+    if any(not re.fullmatch(r"0|[1-9][0-9]*", token) for token in ids):
+        raise ValueError("--gpus requires comma-separated non-negative integer IDs, e.g. 0,1")
+    if len(ids) != len(set(ids)):
+        raise ValueError("--gpus contains duplicate device IDs")
+    return ids
 
 
 @dataclass
@@ -59,16 +71,84 @@ class ToolPaths:
     supermre: Optional[Path] = None
     superphylo_diag: Optional[Path] = None
     zstd: Optional[Path] = None
+    errors: Dict[str, str] = field(default_factory=dict)
+    _probes: Dict = field(default_factory=dict, init=False, repr=False)
+
+    def probe(self, name: str) -> Dict:
+        """Check the actual executable. CPU builds can mention CUDA in their help."""
+        path = getattr(self, name)
+        info = {"path": str(path) if path else None, "ok": False, "gpu": False, "version": None}
+        if not path or not path.is_file() or not os.access(path, os.X_OK):
+            return {**info, "error": self.errors.get(name, f"{name} is missing or not executable")}
+        try:
+            identity = engine_record(path)
+        except (OSError, ValueError) as exc:
+            return {**info, "error": str(exc)}
+        previous = self._probes.get(name)
+        if previous and previous[0] == identity:
+            return previous[1]
+
+        def banner(flag: str) -> str:
+            try:
+                result = subprocess.run([str(path.resolve()), flag], timeout=4, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, errors="replace", check=False)
+                return result.stdout.strip() if result.returncode == 0 else ""
+            except (OSError, subprocess.TimeoutExpired):
+                return ""
+
+        version = banner("--version") or banner("-version")
+        help_text = banner("-h") if name == "supermuscle" or not version else ""
+        text = version or help_text
+        expected = {"superphylo_diag": "superphylo-diag", "zstd": "Zstandard"}.get(name, name)
+        match = re.search(r"(?im)^\s*" + re.escape(expected) + r"\b[^\n]*?\bv?(\d+\.\d+(?:\.\d+)?)", text)
+        if name == "zstd":
+            match = re.search(r"(?i)(?:zstd|zstandard).*?v?(\d+\.\d+(?:\.\d+)?)", text)
+        if match:
+            info.update(ok=True, version=match.group(1), banner=match.group(0).strip())
+            if name in {"supermre", "superphylo_diag"} and match.group(1) != __version__:
+                info.update(ok=False, error=f"{path} is version {match.group(1)}. Rebuild for SuperPhylo {__version__}.")
+            if name == "supermuscle":
+                info["gpu"] = bool(re.search(r"(?<!\w)-gpu\b", help_text) and
+                                   not re.search(r"CPU_ONLY|CPU[- ]only build|CUDA (?:is )?not enabled", version + help_text, re.I))
+            elif name == "superfasttree":
+                info["gpu"] = bool(re.search(r"\bCUDA\b", version, re.I) and
+                                   not re.search(r"CPU_ONLY|no CUDA|without CUDA", version, re.I))
+        else:
+            info["error"] = f"Expected {expected} at {path}, got {text[:120] or 'no valid version response'}"
+        self._probes[name] = (identity, info)
+        return info
+
+    def require(self, name: str, gpu: bool = False) -> Path:
+        info = self.probe(name)
+        if not info["ok"]:
+            raise RuntimeError(info["error"] + ". Check PATH or the SUPERPHYLO_* override.")
+        if gpu and not info["gpu"]:
+            raise RuntimeError(f"{name} at {info['path']} lacks CUDA support. Install a GPU build or use --device cpu without --gpus.")
+        return getattr(self, name).resolve()
+
+    def identity(self, name: str) -> Dict:
+        binary = self.require(name)
+        return engine_record(binary, self._probes[name][1]["version"])
 
     @classmethod
     def discover(cls) -> "ToolPaths":
+        errors = {}
+
         def find_one(env_var: str, candidates: List[str], local_paths: List[Path]) -> Optional[Path]:
             env_val = os.environ.get(env_var)
-            if env_val and Path(env_val).is_file():
-                return Path(env_val)
+            if env_val is not None:
+                path = Path(env_val).expanduser()
+                if path.is_file() and os.access(path, os.X_OK):
+                    return path.resolve()
+                name = env_var.removeprefix("SUPERPHYLO_").lower()
+                errors["superphylo_diag" if name == "diag" else name] = (
+                    f"{env_var}={env_val!r} is missing or not executable"
+                )
+                return None
             for p in local_paths:
-                if p.is_file():
-                    return p
+                if p.is_file() and os.access(p, os.X_OK):
+                    return p.resolve()
             for name in candidates:
                 hit = shutil.which(name)
                 if hit:
@@ -80,7 +160,7 @@ class ToolPaths:
             supermuscle=find_one(
                 "SUPERPHYLO_SUPERMUSCLE",
                 ["supermuscle", "muscle"],
-                [REPO_ROOT.parent / "muscle" / "bin" / "muscle"],
+                [REPO_ROOT.parent / "muscle" / "bin" / name for name in ("supermuscle", "muscle")],
             ),
             superfasttree=find_one(
                 "SUPERPHYLO_SUPERFASTTREE",
@@ -103,6 +183,7 @@ class ToolPaths:
                 [bin_dir / "superphylo-diag", bin_dir / "superphylo-diag.exe"],
             ),
             zstd=find_one("SUPERPHYLO_ZSTD", ["zstd"], []),
+            errors=errors,
         )
 
     def as_dict(self) -> Dict[str, Optional[str]]:
@@ -124,6 +205,8 @@ class RunConfig:
     replicates: int = 25
     until: str = "analyze"
     msa_mode: str = "super5"
+    alphabet: str = "auto"
+    requested_device: str = "auto"
     max_gap_fraction: float = 0.90
     sanitize_ids: str = "auto"  # "auto" | "always" | "never"
     dedup: bool = False
@@ -143,4 +226,40 @@ class RunConfig:
     taxonomy_path: Optional[Path] = None
     keep_work: bool = False
     force: bool = False
+    quiet: bool = False
     tools: ToolPaths = field(default_factory=ToolPaths.discover)
+
+    def __post_init__(self) -> None:
+        for name, value in (("-k/--replicates", self.replicates), ("--workers", self.workers),
+                            ("-t/--threads", self.threads)):
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1")
+        if self.collapse_exact < 0 or not 0 <= self.collapse_proj <= 1:
+            raise ValueError("Require --collapse-exact >= 0 and --collapse-proj in [0, 1]")
+        if self.msa_mode not in {"super5", "align"}:
+            raise ValueError("--msa-mode must be super5 or align")
+        if self.alphabet not in {"auto", "nucleotide", "protein"}:
+            raise ValueError("--alphabet must be auto, nucleotide or protein")
+        if self.requested_device not in {"cpu", "gpu", "auto"}:
+            raise ValueError("--device must be auto, cpu or gpu")
+        ids = parse_gpu_ids(self.gpus)
+        if self.requested_device == "cpu":
+            if ids:
+                raise ValueError("--device cpu is incompatible with --gpus")
+            self.tree_ext = "NONE"
+        elif ids or self.requested_device == "gpu":
+            self.tree_ext = "CUDA"
+
+    @property
+    def effective_device(self) -> str:
+        if self.tree_ext.upper() == "CUDA":
+            return "gpu"
+        if self.tree_ext.upper() != "AUTO":
+            return "cpu"
+        # AUTO delegates selection to the tree executable. SuperMUSCLE defaults to CPU.
+        if self.until in {"qc", "align", "trim"} or not self.tools.probe(self.tree_engine)["gpu"]:
+            return "cpu"
+        return "auto"
+
+    def effective_workers(self, count: int) -> int:
+        return min(count, len(parse_gpu_ids(self.gpus)) or self.workers)

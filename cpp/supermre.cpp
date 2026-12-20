@@ -1,6 +1,7 @@
 // SuperMRE: Landmark-guided Tree-Median Extended Majority-Rule Consensus
 // g++ -O3 -std=c++17 -fopenmp supermre.cpp -o supermre
 // supermre [options] out.nwk tree1.nwk [tree2.nwk ...]
+#include "checked_io.h"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -73,7 +74,8 @@ struct Newick {
                 char c = data[++pos];
                 depth += (c == '[') - (c == ']');
             }
-            if (pos < data.size()) ++pos;
+            if (depth) throw runtime_error("Unclosed Newick comment in " + source_path);
+            ++pos;
         }
         return '\0';
     }
@@ -89,14 +91,17 @@ struct Newick {
                 if (a == c) ++pos;
                 name += a;
             }
-            return name;
+            throw runtime_error("Unclosed quoted label in " + source_path);
         }
         size_t begin = pos;
         while (pos < data.size() && data[pos] != ':' && data[pos] != ',' &&
-               data[pos] != ')' && data[pos] != ';' && data[pos] != '[') ++pos;
+               data[pos] != '(' && data[pos] != ')' && data[pos] != ';' && data[pos] != '[') ++pos;
         size_t end = pos;
         while (end > begin && (unsigned char)data[end-1] <= ' ') --end;
-        return data.substr(begin, end - begin);
+        string token = data.substr(begin, end - begin);
+        if (token.find_first_of(" \t\r\n]") != string::npos)
+            throw runtime_error("Malformed Newick label in " + source_path);
+        return token;
     }
 
     Tree read(Taxa &taxa, bool first) {
@@ -113,10 +118,24 @@ struct Newick {
             graph[u].head = (int)edges.size()-1;
             ++graph[u].degree;
         };
+        auto malformed = [&]() { throw runtime_error("Malformed or truncated Newick in " + source_path); };
+        if (peek() != '(') malformed();
+        bool need_child = true;
         while (true) {
             char c = peek();
-            if (c == ',') { ++pos; continue; }
-            if (c == ';' || c == '\0') break;
+            if (c == '\0') malformed();
+            if (c == ';') {
+                ++pos;
+                if (need_child || !stack.empty() || peek() || pos != data.size()) malformed();
+                break;
+            }
+            if (need_child == (c == ',' || c == ')')) malformed();
+            need_child = c == '(' || c == ',';
+            if (c == ',') {
+                if (stack.empty()) malformed();
+                ++pos;
+                continue;
+            }
             if (c == '(') {
                 stack.push_back((int)graph.size());
                 graph.emplace_back();
@@ -139,13 +158,16 @@ struct Newick {
                 graph.emplace_back();
                 tips.push_back(u);
                 names.push_back(label());
+                if (names.back().empty()) malformed();
             }
             if (peek() == ':') {
                 ++pos;
                 peek();
-                if (pos < data.size()) {
+                if (pos == data.size()) malformed();
+                {
                     const char *a = data.data() + pos;
                     auto end = from_chars(a + (*a == '+'), data.data()+data.size(), length);
+                    if (end.ec != errc{} || !isfinite(length)) malformed();
                     pos = (size_t)(end.ptr - data.data());
                     length = max(0.,length);
                 }
@@ -175,12 +197,14 @@ struct Newick {
         }
         const auto &id = taxa.id;
         vector<int> index(graph.size(), -2);
+        vector<char> seen(n, 0);
         int anchor = 0;
         for (int i = 0; i < n; ++i) {
             auto it = id.find(names[i]);
             if (it == id.end()) {
                 throw runtime_error("Unknown leaf label '" + names[i] + "' in tree: " + source_path);
             }
+            if (seen[it->second]++) throw runtime_error("Duplicate leaf " + names[i] + " in " + source_path);
             index[tips[i]] = it->second;
             if (index[tips[i]] == 0) anchor = tips[i];
         }
@@ -299,19 +323,21 @@ struct Counts {
 struct Consensus {
     int n;
     vector<int> parent, size, proj_count;
+    vector<char> is_phase2;
     vector<Key> key;
 
-    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), proj_count(n+1, 0), key(n+1) {
+    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), proj_count(n+1, 0), is_phase2(n+1, 0), key(n+1) {
         parent[0] = -1;
         parent[n] = 0;
         size[n] = n-1;
         for (int i = 0; i < n; ++i) key[i] = tag(i);
     }
 
-    int add(int p, int leaves, Key k, int pcnt = 0) {
+    int add(int p, int leaves, Key k, int pcnt = 0, char p2 = 0) {
         parent.push_back(p);
         size.push_back(leaves);
         proj_count.push_back(pcnt);
+        is_phase2.push_back(p2);
         key.push_back(k);
         return (int)parent.size()-1;
     }
@@ -793,10 +819,10 @@ static vector<Track> trace(Sample &s, const vector<char> &core, int pivot, int t
 // Conditional mode of the graft position given each restricted tree.
 // Preserve unplaced tips at their observed multifurcation. Reinsert all
 // tips voting for the same edge together, leaving their order unresolved.
-// Damp polished split weights by the minimum empirical graft frequency
-// (ballot_count / R) among non-trivial regrafted clades (mass >= max(2, 0.5%
-// of split minor mass)) so a low-support rogue clade cannot fabricate 100%
-// projection support for an unsupported attachment.
+// Root-invariant boundary-crossing damping: for each polished split, damp
+// its weight by the minimum empirical side-stay frequency among non-trivial
+// regrafted clades (mass >= max(2, 0.5% of split minor mass)) whose graft
+// ballots actually cross the split boundary.
 static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &core,
                       vector<Track> &paths, const vector<vector<Graft>> &ballots,
                       const vector<int> &mass) {
@@ -806,7 +832,7 @@ static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &
         return a.r != b.r ? a.r < b.r : a.l > b.l;
     });
     Counts host(m);
-    vector<int> up(m), stack, pos(d);
+    vector<int> up(m, -1), stack, pos(d);
     for (int i = m-1; i >= 0; --i) {
         while (!stack.empty() && paths[stack.back()].l > paths[i].l) stack.pop_back();
         if (!stack.empty()) up[i] = stack.back();
@@ -838,10 +864,77 @@ static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &
         moved[b] = true;
     }
     int r_tot = (int)profile.size();
-    vector<double> b_conf(d, 1.0);
+    struct CrossEv { int mass_b; int stay_cnt; };
+    vector<vector<CrossEv>> cross_pre(m), cross_post(m);
+    vector<int> acc_pre(m, 0), acc_post(m, 0), touched_u;
     for (int b = 0; b < d; ++b) {
-        if (moved[b] && !ballots[b].empty()) {
-            b_conf[b] = (double)ballots[b].front().count / (double)r_tot;
+        if (!moved[b] || mass[b] < 2) continue;
+        if ((int)ballots[b].size() == 1 && ballots[b][0].count == r_tot) continue;
+        struct BPos { int h; int count; bool is_edge; };
+        vector<BPos> bps;
+        bps.reserve(ballots[b].size());
+        int ph = -1;
+        bool pe = false;
+        int lca = -1;
+        for (const auto &g : ballots[b]) {
+            int hg = host[g.key].node;
+            bool eg = hg >= 0;
+            if (!eg) {
+                for (int ii = g.l; ii < g.r; ++ii) {
+                    int a = profile[g.tree].order[ii];
+                    if (!core[a]) continue;
+                    if (hg < 0) hg = host[tag(a)].node;
+                    while (hg >= 0 && (paths[hg].l > pos[a] || paths[hg].r <= pos[a])) hg = up[hg];
+                }
+            }
+            if (hg >= 0) {
+                bps.push_back({hg, g.count, eg});
+                if (ph < 0) { ph = hg; pe = eg; }
+                if (lca < 0) {
+                    lca = hg;
+                } else {
+                    while (lca >= 0 && (paths[lca].l > paths[hg].l || paths[lca].r < paths[hg].r)) {
+                        lca = up[lca];
+                    }
+                }
+            }
+        }
+        if (ph < 0) continue;
+        int sum_all = 0;
+        for (const auto &bp : bps) sum_all += bp.count;
+        // Walk from each ballot node up to lca (or root if sum_all < r_tot)
+        int stop_node = (sum_all < r_tot) ? -1 : lca;
+        touched_u.clear();
+        auto add_u = [&](int u, int dp, int dq) {
+            if (acc_pre[u] == 0 && acc_post[u] == 0) touched_u.push_back(u);
+            acc_pre[u] += dp;
+            acc_post[u] += dq;
+        };
+        for (const auto &bp : bps) {
+            int u = bp.h;
+            add_u(u, bp.is_edge ? 0 : bp.count, bp.count);
+            if (u == stop_node) continue;
+            u = up[u];
+            while (u >= 0 && u != stop_node) {
+                add_u(u, bp.count, bp.count);
+                u = up[u];
+            }
+            if (u >= 0 && u == lca && stop_node == lca) {
+                add_u(u, bp.count, bp.count);
+            }
+        }
+        const auto &pp = paths[ph];
+        for (int u : touched_u) {
+            int cpre = acc_pre[u], cpost = acc_post[u];
+            acc_pre[u] = 0;
+            acc_post[u] = 0;
+            const auto &pu = paths[u];
+            bool in_post = (pp.l >= pu.l && pp.r <= pu.r);
+            bool in_pre = in_post && !(ph == u && pe);
+            int sp = in_pre ? cpre : (r_tot - cpre);
+            int sq = in_post ? cpost : (r_tot - cpost);
+            if (sp < r_tot) cross_pre[u].push_back({mass[b], sp});
+            if (sq < r_tot) cross_post[u].push_back({mass[b], sq});
         }
     }
     Sample clean;
@@ -863,25 +956,26 @@ static Sample regraft(const vector<Sample> &profile, int j, const vector<char> &
             if (!moved[b]) push_b(b);
         }
         for (int b = vertex[h]; b >= 0; b = next[b]) push_b(b);
-        auto emit = [&]() {
+        auto emit = [&](bool include_first) {
             int l = begin[p.l], rr = (int)clean.order.size();
             if (p.weight >= 0 && rr - l >= 2 && rr - l <= d - 2) {
                 int m_sub = pref_mass[rr] - pref_mass[l];
                 int m_min = min(m_sub, tot_all_mass - m_sub);
                 double thresh = max(2.0, 0.005 * (double)m_min);
                 double sc = 1.0;
-                for (int k = l; k < rr; ++k) {
-                    int b = clean.order[k];
-                    if (moved[b] && (double)mass[b] >= thresh) {
-                        sc = min(sc, b_conf[b]);
+                const auto &evs = include_first ? cross_post[h] : cross_pre[h];
+                for (const auto &ev : evs) {
+                    if ((double)ev.mass_b >= thresh) {
+                        double prob = (double)ev.stay_cnt / (double)r_tot;
+                        if (prob < sc) sc = prob;
                     }
                 }
                 clean.edges.push_back({l, rr, p.weight * sc});
             }
         };
-        emit();
+        emit(false);
         for (int b = first[h]; b >= 0; b = next[b]) push_b(b);
-        if (first[h] >= 0) emit();
+        if (first[h] >= 0) emit(true);
     }
     clean.orient(0);
     return clean;
@@ -971,12 +1065,13 @@ struct Resolution {
 };
 
 static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
-                          const vector<int> &mass, const Counts &counts) {
+                          const vector<int> &mass, const Counts &counts,
+                          int collapse_exact, double collapse_proj) {
     int d = (int)blocks.size(), r = (int)profile.size();
     Refinement tree(d);
     auto votes = candidates(profile,blocks,counts);
     if (votes.empty()) {
-        tree.star();
+        if (collapse_proj <= 0.0) tree.star();
         return {move(tree.parent), move(tree.support)};
     }
     auto anchors = landmarks(mass,votes,profile);
@@ -997,20 +1092,25 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
         return a.key.a < b.key.a;
     });
     for (auto &e : votes) {
+        // Phase-1 anti-poisoning gate on large landmark polytomies (d >= 64):
+        // prevent unsupported splits (< collapse_proj) from fusing backbone
+        // clades before Phase-2 resolves the clean residual polytomy.
+        if (!anchors.empty() && d >= 64 && r >= 3 && collapse_exact >= 0 && collapse_proj > 0.0 &&
+            e.exact <= collapse_exact && ((double)e.count / (double)r + 1e-12 < collapse_proj)) continue;
         tree.offer(e,profile[e.tree]);
         if ((int)tree.parent.size() == 2*d-2) break;
     }
     return {move(tree.parent), move(tree.support)};
 }
 
-static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res) {
+static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res, char p2) {
     const auto &p = res.parent;
     const auto &sup = res.support;
     int d = (int)ch.size()+1, m = (int)p.size();
     vector<int> id(m), children(m);
     copy(ch.begin(),ch.end(),id.begin()+1);
     id[d] = u;
-    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{},sup[i]);
+    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{},sup[i],p2);
     for (int i = 1; i < m; ++i) if (i != d) {
         c.parent[id[i]] = id[p[i]];
         ++children[p[i]];
@@ -1025,7 +1125,8 @@ static void install(Consensus &c, int u, const vector<int> &ch, const Resolution
     }
 }
 
-static void refine(Consensus &c, const vector<Index> &index, const Counts &counts) {
+static void refine(Consensus &c, const vector<Index> &index, const Counts &counts,
+                   int collapse_exact, double collapse_proj, char p2) {
     Layout layout(c);
     int r = (int)index.size(), m = (int)layout.polytomies.size();
     vector<int> offset(m+1);
@@ -1063,16 +1164,17 @@ static void refine(Consensus &c, const vector<Index> &index, const Counts &count
             blocks.push_back(c.key[v]);
             mass.push_back(c.size[v]);
         }
-        solutions[i] = resolve(profile,blocks,mass,counts);
+        solutions[i] = resolve(profile,blocks,mass,counts,collapse_exact,collapse_proj);
     }
     for (int i = 0; i < m; ++i) {
         int u = layout.polytomies[i];
-        install(c,u,layout.ch[u],solutions[i]);
+        install(c,u,layout.ch[u],solutions[i],p2);
     }
 }
 
 // Collapse splits that fail both raw exact replication (count <= collapse_exact)
-// and landmark-polished projection consensus (proj_count / r < collapse_proj).
+// and landmark-polished projection consensus (proj_count / r < threshold).
+// Phase-2 residual splits require majority projection consensus (>= 0.50).
 static int collapse_unsupported(Consensus &c, Counts &counts, int r,
                                 int collapse_exact, double collapse_proj,
                                 vector<char> &dropped_mask) {
@@ -1082,7 +1184,8 @@ static int collapse_unsupported(Consensus &c, Counts &counts, int r,
     int dropped = 0;
     for (int u = c.n + 1; u < m; ++u) {
         double proj_frac = (double)c.proj_count[u] / (double)r;
-        if (counts[c.key[u]].count <= collapse_exact && proj_frac + 1e-12 < collapse_proj) {
+        double thr_u = c.is_phase2[u] ? max(collapse_proj, 0.50) : collapse_proj;
+        if (counts[c.key[u]].count <= collapse_exact && proj_frac + 1e-12 < thr_u) {
             dropped_mask[u] = 1;
             ++dropped;
         }
@@ -1120,6 +1223,7 @@ static void write_edge_table(const char *path, const Consensus &c, Counts &count
                  dropped_mask[u] ? 1 : 0);
         out << buf;
     }
+    finish_output(out, path);
 }
 
 static string quote(const string &s) {
@@ -1163,6 +1267,7 @@ static void write_tree(const char *path, const Taxa &taxa, const Consensus &c,
         }
     }
     out << ";\n";
+    finish_output(out, path);
 }
 
 static void append_tree_list(const string &list_path, vector<string> &paths) {
@@ -1181,10 +1286,10 @@ static void append_tree_list(const string &list_path, vector<string> &paths) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "SuperMRE v0.2.1 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
+            "SuperMRE v1.0.0 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
             "Usage: %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
             "Options:\n"
-            "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default: 0.20; 0 disables)\n"
+            "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default 0.20, 0 disables)\n"
             "  --collapse-exact <int>   Max exact replicate count eligible for collapse (default: 1)\n"
             "  --strict-binary          Disable unsupported split collapse (output strictly binary tree)\n"
             "  --edge-table <tsv>       Write per-edge consensus EBC/projection statistics TSV\n"
@@ -1211,19 +1316,16 @@ int main(int argc, char **argv) {
                 print_usage(argv[0]);
                 return 0;
             } else if (arg == "-v" || arg == "--version") {
-                printf("supermre 0.2.1\n");
+                printf("supermre 1.0.0\n");
                 return 0;
             } else if (arg == "--strict-binary") {
                 strict_binary = true;
             } else if (arg == "--collapse-proj" && i + 1 < argc) {
-                collapse_proj = stod(argv[++i]);
-                if (collapse_proj < 0.0 || collapse_proj > 1.0) {
-                    throw runtime_error("--collapse-proj must be in [0, 1]");
-                }
+                collapse_proj = parse_fraction_arg(arg, argv[++i]);
             } else if (arg == "--collapse-exact" && i + 1 < argc) {
-                collapse_exact = stoi(argv[++i]);
+                collapse_exact = parse_int_arg(arg, argv[++i], 0);
             } else if ((arg == "-t" || arg == "--threads") && i + 1 < argc) {
-                threads = stoi(argv[++i]);
+                threads = parse_int_arg(arg, argv[++i]);
             } else if ((arg == "-l" || arg == "--list") && i + 1 < argc) {
                 list_files.push_back(argv[++i]);
             } else if (arg == "--edge-table" && i + 1 < argc) {
@@ -1253,6 +1355,11 @@ int main(int argc, char **argv) {
         }
         for (const auto &lf : list_files) append_tree_list(lf, tree_paths);
 
+        vector<string> inputs = tree_paths;
+        inputs.insert(inputs.end(), list_files.begin(), list_files.end());
+        for (size_t i = 1; i < positional.size(); ++i)
+            if (positional[i].find('@') == 0) inputs.push_back(positional[i].substr(1));
+        check_outputs(inputs, {out_path, edge_table_path});
         if (tree_paths.empty()) {
             print_usage(argv[0]);
             return 1;
@@ -1297,8 +1404,14 @@ int main(int argc, char **argv) {
             for (const Tree &t : trees) index.emplace_back(t, n);
         }
         int rounds = 0;
+        int eff_ex = strict_binary ? -1 : collapse_exact;
+        double eff_pr = strict_binary ? 0.0 : collapse_proj;
+        if (eff_pr > 0.0 && (int)c.parent.size() < 2 * n - 2) {
+            refine(c, index, counts, eff_ex, eff_pr, 0);
+            ++rounds;
+        }
         while ((int)c.parent.size() < 2 * n - 2) {
-            refine(c, index, counts);
+            refine(c, index, counts, -1, 0.0, 1);
             ++rounds;
         }
         vector<char> dropped_mask;
@@ -1317,6 +1430,7 @@ int main(int argc, char **argv) {
                n, r, mrc, out_splits, collapsed, strict_binary ? "true" : "false",
                strict_binary ? -1 : collapse_exact, strict_binary ? 0.0 : collapse_proj,
                rounds, dt);
+        check_stdout();
         return 0;
     } catch (const exception &ex) {
         fprintf(stderr, "[supermre error] %s\n", ex.what());

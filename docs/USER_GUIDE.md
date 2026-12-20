@@ -1,0 +1,191 @@
+# User Guide (`superphylo run`)
+
+`superphylo run` executes the complete six-stage perturbation-ensemble phylogenetics pipeline:
+
+```text
+[1/6 QC] -> [2/6 MSA] -> [3/6 Trim] -> [4/6 Tree] -> [5/6 SuperMRE (+ optional Refit)] -> [6/6 Analyze]
+```
+
+On restart, SuperPhylo validates the input hashes, effective options, engine identity and output sizes and SHA-256 hashes in each stage checkpoint. Changing a tree model invalidates the affected trees and consensus. It can still reuse valid trimmed alignments after raw files have been removed.
+
+---
+
+## 1. Choosing a Preset & Replicate Count
+
+| Preset | Replicates (`K`) | Branch-Length Refit | Recommended Use Case |
+| :--- | :---: | :---: | :--- |
+| `--preset fast` | `9` | Off | Quick exploratory triage on very large datasets |
+| `--preset balanced` *(default)* | `25` | Off | Stratified ensemble (`none_0` + 4 guide-tree perms × 6 seeds) |
+| `--preset accurate` | `25` | **On** (`--refit`) | Request ML lengths on a binary consensus and retain EBC supports |
+
+For FASTA input, `-k` sets a positive replicate count. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`.
+
+### Branch-length refitting
+
+`--refit` and `--preset accurate` check the actual unrooted consensus topology. Proj20 may leave multifurcations. In that case SuperPhylo preserves the consensus, warns on stderr and records `refit.status = "skipped"` with the reason in `summary.json` and `report.md`. Use `--strict-binary` to disable collapse if you require a binary tree. The pipeline never resolves multifurcations during refitting.
+
+For binary trees the engine log is `work/logs/refit.log`. SuperPhylo requires identical leaf sets, zero normalized RF distance and a matched EBC support for every internal edge before using the refitted tree.
+
+```bash
+# Default balanced run (K=25, auto protein/DNA detection, auto CPU/GPU)
+superphylo run -i seqs.fa -o out_dir
+
+# Request a binary consensus, refit and taxonomy
+superphylo run -i seqs.fa -o out_dir --preset accurate --strict-binary --tax taxonomy.tsv
+
+# Custom replicate count (e.g. K=13)
+superphylo run -i seqs.fa -o out_dir -k 13
+```
+
+---
+
+## 2. Stratified Perturbation Design
+
+By default (`K = 25`), SuperPhylo runs `supermuscle -super5` with the following combinations.
+- `none_0`: unperturbed baseline (`-perm none -perturb 0`)
+- 4 guide-tree joining permutations (`none`, `abc`, `acb`, `bca`) × 6 HMM perturbation seeds (`1..6`)
+
+`--msa-mode align` selects the all-pairs command for each replicate. Both commands receive one permutation and seed per invocation. SuperMUSCLE’s standalone `-align -stratified -replicates 6` instead uses seeds 0 through 5 for 24 alignments.
+
+Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the available count R, appending R if absent. The first tree represents K=1. `convergence.tsv` reports normalized RF distance to the full consensus.
+
+---
+
+## 3. Multi-GPU & Multi-Worker Scheduling
+
+### Multi-GPU Execution
+
+Pass unique nonnegative CUDA indices with `--gpus`. One worker per listed GPU runs up to the replicate count. Each process sees its assigned device in `CUDA_VISIBLE_DEVICES`. The scheduler does the following.
+- Spawns one concurrent worker per GPU with isolated `CUDA_VISIBLE_DEVICES`
+- Passes `-gpu` to `SuperMUSCLE` during Stage 2
+- Passes `-ext CUDA` to `superFastTree` during Stage 4
+
+```bash
+# Run across 4 GPUs (16 CPU threads per worker)
+superphylo run -i seqs.fa -o out_dir --gpus 0,1,2,3 -t 16
+```
+
+### Single-GPU or CPU-Only Execution
+
+```bash
+# Force single GPU (device 0)
+superphylo run -i seqs.fa -o out_dir --device gpu --gpus 0 -t 16
+
+# CPU-only mode with 4 concurrent replicate workers × 16 threads each (64 cores total)
+superphylo run -i seqs.fa -o out_dir --device cpu --workers 4 -t 16
+```
+`--device cpu` rejects `--gpus` and sets `-ext NONE` on the tree engine. `--device gpu` or a GPU list requires CUDA builds. In automatic mode without a list, SuperMUSCLE uses CPU and the tree engine chooses its backend. See the engine logs for actual dispatch and fallback.
+
+`work/run_config.json` records `requested_device`, `effective_device`, `effective_workers`, `threads` and `worker_threads_total`. The total is a scheduling budget for concurrent alignment or tree workers. OpenMP may cap actual thread counts. Threads and workers must be positive.
+> **Tip**: On datasets with `>150,000` sequences, keep `--workers` modest (e.g., `1–4` on CPU or `1` worker per GPU) so peak RAM stays safely within node memory.
+
+---
+
+## 4. Starting from Pre-Built MSAs (`--msa`)
+
+If you already generated an ensemble of MSAs (plain `.afa`/`.fa`, `.gz`, or `.zst`), skip Stages 1–2 and start directly from `--msa`:
+
+```bash
+# Pass multiple MSA files
+superphylo run --msa work_msa/rep_*.afa.zst -o out_dir --gpus 0,1
+
+# Or pass a directory containing MSA files
+superphylo run --msa path/to/msas_dir/ -o out_dir --gpus 0,1
+```
+
+Each file supplies one replicate. Directories are scanned in sorted order for `.afa`, `.fa`, `.fasta`, `.aln`, `.faa` and `.fna`, including `.gz` or `.zst` compression. The ordered paths and count are recorded in `work/run_config.json`. Use unique filename stems across directories and formats. All inputs must have the same unique, Newick-safe IDs.
+
+`--msa` skips QC and alignment. Omit `-k`, `--dedup` and `--sanitize-ids`. The stops `--until qc` and `--until align` are invalid. By default the pipeline trims into `work/msa/trimmed/`. Use `--max-gap 1.0` to pass the alignments through unchanged. In both cases `--until trim` records `trimmed_files` and stops before inference.
+
+---
+
+## 5. Input QC, Sequence IDs, Models & Trimming
+
+- **Automatic Alphabet & Model Selection (`--model auto`, default)**:
+  - `--alphabet auto` considers IUPAC nucleotide letters `ACGTUNRYSWKMBDHV` and requires at least one third of letters to be `ACGTUN`. QC scans the FASTA. Supplied MSAs are sampled through 20 records each and must agree in auto mode. Use `--alphabet protein` or `--alphabet nucleotide` for ambiguous inputs.
+  - Super5 receives `-amino` or `-nt` from the resolved alphabet. `--msa-mode align` always performs its own alphabet detection. The override still controls QC and the tree model.
+  - Selects `-lg` for protein and `-nt -gtr` for nucleotide.
+  - Protein models are `lg`, `wag` and `jtt`. JTT uses the engine default. Nucleotide models are `gtr` and `jc`.
+- **Reversible Newick ID Sanitization (`--sanitize-ids auto`, default)**:
+  - The first whitespace-delimited token after `>` is the ID. Empty headers, duplicate IDs, empty or all-gap records and fewer than four distinct sequences fail QC. Choose `auto` or `always` for Newick punctuation in IDs.
+  - With `--sanitize-ids auto`, SuperPhylo detects unsafe IDs, maps them to clean tokens (`SP0000001`, ...) in `work/qc/id_map.tsv`, runs all stages safely, and **restores the exact original labels** (properly Newick-quoted) onto `superphylo.nwk`.
+- **Exact-Sequence Deduplication (`--dedup`)**:
+  - Only the first member of each group of identical sequences appears in the tree. Removed members are never reinserted. `work/qc/dedup_map.tsv` links every member to its representative. The report and summary show input, representative, removed and output leaf counts.
+  - Use original IDs in `--tax`. The pipeline maps them to working IDs for all replicate trees. Diagnostic tables and iTOL annotations use the final leaf IDs.
+- **Streaming Gap Trimming (`--max-gap 0.90`, default)**:
+  - Powered by native C++ `superphylo-diag trim` (`O(ncols)` RAM, two-pass streaming), keeping columns with `<= 90%` gaps.
+- **`/dev/shm` Staging (`--no-shm` to disable)**:
+  - Compressed alignments can use shared memory while a native tool reads them. A free-space check accounts for concurrent reservations. Use `--no-shm` to stage on disk.
+
+---
+
+## 6. Staged Execution, Resuming & Logging
+
+- **Stop cleanly after a specific stage** with `--until`:
+  - Choices: `qc`, `align`, `trim`, `tree`, `supermre`, `analyze` (default).
+  - To use trimmed alignments on a different host, pass the copied directory via `--msa` with `--max-gap 1.0`.
+- **Force recomputation** with `--force`: ignores checkpoints and moves prior analysis folders and reports to `work/previous_analysis_*`.
+- **Progress vs. JSON output**:
+  - Stage progress (`[1/6 QC]`, `[2/6 MSA]`, ...) is printed to **`stderr`**.
+  - Final structured `summary.json` payload is printed to **`stdout`**, so `superphylo run ... > run_summary.json` always yields clean JSON.
+  - Pass `-q / --quiet` to silence `stderr` progress lines.
+- **Per-replicate Engine Logs**:
+  - Live stderr is archived in `work/logs/msa/<rep>.log`, `work/logs/trees/<rep>.log` and `work/logs/refit.log`. Failure messages identify the log and show up to 25 lines per stream from the last 16 KiB. Set `SUPERPHYLO_DEBUG=1` or use `--debug` for a traceback.
+
+---
+
+## 7. Output from `superphylo run`
+
+This layout shows a complete FASTA run with at least two replicate trees. `--msa` skips QC and raw alignment generation.
+
+```text
+<out_dir>/
+├── superphylo.nwk                  # Final SuperMRE consensus tree (original IDs restored; EBC supports preserved even with --refit)
+├── summary.json                    # Machine-readable QC, consensus, diagnostics, taxonomy & timing summary
+├── report.md                       # Markdown diagnostic report
+├── diagnostics/
+│   ├── consensus/                  # EBC labels, no independent SH support
+│   └── single_tree/                # SH-like supports from the first ML tree
+├── itol/
+│   ├── itol_traffic_light.txt      # iTOL v5 TREE_COLORS branch-color overlay
+│   ├── itol_ebc_labels.txt         # Optional, for eligible branches
+│   └── itol_rogue_bars.txt         # Optional, when transfers were attributed
+├── taxonomy/                       # Created when --tax is supplied
+│   └── taxonomy_<rank>.tsv         # Per-taxon F1, ensemble monophyly & shattered-clade anatomy
+└── work/
+    ├── run_config.json             # Exact resolved binaries, flags & replicate specs
+    ├── supermre_edges.tsv          # Per-edge exact EBC & landmark projection support from supermre
+    ├── supermre_stats.json         # Consensus split counts, collapsed splits & runtime
+    ├── qc/                         # input_qc.json, sanitized FASTA, id_map.tsv, dedup_map.tsv
+    ├── msa/raw/                    # <rep>.afa and checkpoints. Raw files are normally removed after trim.
+    ├── msa/trimmed/                # Trimmed replicate MSAs + trim stats
+    ├── trees/                      # Individual replicate ML trees (<rep>.nwk + checkpoints)
+    ├── consensus_raw.nwk           # Before optional length refit and ID restoration
+    └── logs/                       # msa/, trees/ and optional refit.log
+```
+
+Both diagnostic folders contain `edges_diagnostics.tsv`, `depth_summary.tsv`, `red_flags.tsv` and `diagnostics_summary.json`. Native TBE analysis also writes `rogue_taxa.tsv`. For standalone analysis of a SuperMRE consensus, use `superphylo analyze --support-kind ebc`. The default `sh` applies to single ML trees.
+
+## 8. Output from `superphylo analyze`
+
+With `-o analysis_out` the target stays at its input path. Without `-o` the summary goes to stdout. Convergence still uses a working directory.
+
+```text
+analysis_out/
+├── summary.json
+├── report.md
+├── diagnostics/                 # With --replicates, one target
+│   ├── edges_diagnostics.tsv
+│   ├── depth_summary.tsv
+│   ├── red_flags.tsv
+│   ├── diagnostics_summary.json
+│   └── rogue_taxa.tsv           # Native TBE only
+├── itol/                        # With replicates unless --no-itol
+├── taxonomy/taxonomy_<rank>.tsv # With --tax
+├── convergence.tsv              # With --replicates and --convergence
+└── work_convergence/            # Prefix consensus trees
+```
+
+Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is the first rank. `--tax-col all` selects every rank. With no header, two columns give rank `taxon` and wider tables use `rank_1`, `rank_2` and so on.
+
+Use `summary.json` to identify current outputs. Reusing a directory can leave earlier optional files on disk. For an independent analysis choose a new output directory.

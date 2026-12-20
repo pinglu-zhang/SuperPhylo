@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import math
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import RunConfig
-from .runner import open_text_stream, run_command, stage_uncompressed_file, write_json_atomic
+from .runner import (engine_record, load_checkpoint, open_text_stream, parse_native_json, run_command, save_checkpoint,
+                     stage_input, stage_spec, stage_uncompressed_file)
+from .tree import validate_stems
 
 
 def _trim_python_streaming(
@@ -50,6 +52,8 @@ def _trim_python_streaming(
                     if col_pos + len(s) > len(gap_counts):
                         gap_counts.extend([0] * (col_pos + len(s) - len(gap_counts)))
                 for ch in s:
+                    if col_pos >= len(gap_counts):
+                        raise ValueError(f"Inconsistent MSA sequence length in {in_afa}")
                     if ch in "-.":
                         gap_counts[col_pos] += 1
                     col_pos += 1
@@ -57,7 +61,7 @@ def _trim_python_streaming(
         finish_p1()
 
     if n_seqs == 0 or ncols == 0:
-        return {"n_sequences": 0, "raw_cols": 0, "kept_cols": 0, "retention_pct": 0.0}
+        raise ValueError(f"Empty MSA file: {in_afa}")
 
     max_gaps = int(math.floor(n_seqs * max_gap_fraction + 1e-12))
     keep_idx = [i for i, g in enumerate(gap_counts[:ncols]) if g <= max_gaps]
@@ -105,8 +109,11 @@ def trim_alignment_gap(
     zstd_bin: Optional[Path] = None,
     stage_dir: Optional[Path] = None,
     use_shm: bool = True,
+    quiet: bool = False,
 ) -> Dict:
     """Filter alignment columns whose gap fraction exceeds `max_gap_fraction`."""
+    if in_afa.resolve() == out_afa.resolve():
+        raise ValueError(f"Trim output would overwrite MSA input {in_afa}")
     if diag_bin is not None and diag_bin.is_file():
         out_afa.parent.mkdir(parents=True, exist_ok=True)
         tmp = out_afa.with_suffix(out_afa.suffix + ".tmp")
@@ -114,7 +121,7 @@ def trim_alignment_gap(
             in_afa,
             stage_dir or out_afa.parent / "_stage",
             zstd_bin=zstd_bin,
-            use_shm=use_shm,
+            use_shm=use_shm, quiet=quiet,
         ) as plain_in:
             res = run_command(
                 [
@@ -125,12 +132,13 @@ def trim_alignment_gap(
                     "--out",
                     str(tmp),
                     "--max-gap",
-                    f"{max_gap_fraction:.6f}",
+                    str(max_gap_fraction),
                 ],
                 check=True,
             )
+        stats = parse_native_json(res.stdout)
         tmp.replace(out_afa)
-        return json.loads(res.stdout.strip().splitlines()[-1])
+        return stats
     return _trim_python_streaming(in_afa, out_afa, max_gap_fraction=max_gap_fraction, zstd_bin=zstd_bin)
 
 
@@ -142,23 +150,40 @@ def _out_name_for_msa(msa: Path) -> str:
     return name
 
 
-def run_msa_trimming(msa_files: List[Path], out_dir: Path, cfg: RunConfig) -> List[Path]:
+def trim_spec(source: dict, cfg: RunConfig) -> dict:
+    engine = (cfg.tools.identity("superphylo_diag") if cfg.max_gap_fraction < 1 and cfg.tools.superphylo_diag
+              else engine_record(None))
+    zstd = cfg.tools.identity("zstd") if source["path"].lower().endswith(".zst") and cfg.tools.zstd else None
+    return stage_spec("trim", [source], engine, max_gap_fraction=cfg.max_gap_fraction, zstd=zstd)
+
+
+def run_msa_trimming(msa_files: List[Path], out_dir: Path, cfg: RunConfig,
+                     *, from_raw: bool = False) -> List[Path]:
     """Trim all replicate alignments with checkpointing, --force, and parallel workers."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    validate_stems(msa_files)
+
     def trim_one(msa: Path) -> Tuple[Path, Dict]:
         out_p = out_dir / _out_name_for_msa(msa)
-        done_json = out_dir / f"{out_p.stem}.trim.json"
-        if not cfg.force and out_p.is_file() and out_p.stat().st_size > 0 and done_json.is_file():
-            return out_p, json.loads(done_json.read_text(encoding="utf-8"))
+        if msa.resolve() == out_p.resolve():
+            raise ValueError(f"Trimmed output would overwrite MSA input {msa}")
+        done_json = out_dir / f"{out_p.stem}.trim.done.json"
+        parent = msa.with_name(f"{msa.stem}.msa.done.json") if from_raw else None
+        spec = trim_spec(stage_input(msa, parent), cfg)
+        if not cfg.force:
+            cached = load_checkpoint(done_json, spec, [out_p])
+            if cached:
+                return out_p, cached
         if cfg.max_gap_fraction >= 1.0:
             # Pass-through without column removal (decompress if needed)
             with stage_uncompressed_file(
-                msa, out_dir / "_stage", zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm
+                msa, out_dir / "_stage", zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm, quiet=cfg.quiet
             ) as plain:
                 if plain != out_p:
                     tmp = out_p.with_suffix(out_p.suffix + ".tmp")
-                    tmp.write_bytes(plain.read_bytes())
+                    with plain.open("rb") as src, tmp.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1 << 20)
                     tmp.replace(out_p)
             stats = {"skipped_trim": True, "max_gap": cfg.max_gap_fraction}
         else:
@@ -169,9 +194,11 @@ def run_msa_trimming(msa_files: List[Path], out_dir: Path, cfg: RunConfig) -> Li
                 diag_bin=cfg.tools.superphylo_diag,
                 zstd_bin=cfg.tools.zstd,
                 stage_dir=out_dir / "_stage",
-                use_shm=cfg.use_shm,
+                use_shm=cfg.use_shm, quiet=cfg.quiet,
             )
-        write_json_atomic(done_json, stats)
+        if stats.get("kept_cols") == 0:
+            raise ValueError(f"No columns remain after trimming {msa}")
+        save_checkpoint(done_json, spec, [out_p], **stats)
         return out_p, stats
 
     max_workers = max(1, min(cfg.workers, len(msa_files), 8))

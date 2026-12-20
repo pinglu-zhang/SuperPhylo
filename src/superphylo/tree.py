@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
 
 from .config import RunConfig, parse_gpu_ids
-from .runner import open_text_stream, run_command, stage_uncompressed_file, write_json_atomic
-
-NT_CHARS = set("ACGTUNacgtun-.")
+from .qc import infer_alphabet
+from .runner import (load_checkpoint, log_progress, open_text_stream, run_command, save_checkpoint,
+                     stage_input, stage_spec, stage_uncompressed_file)
 
 
 def detect_msa_alphabet(msa_path: Path, zstd_bin: Optional[Path] = None, max_seqs: int = 20) -> str:
     """Quickly detect whether an alignment is nucleotide or protein from the first sequences."""
     seen = 0
-    nt_only = True
+    counts = Counter()
     with open_text_stream(msa_path, zstd_bin=zstd_bin) as fh:
         for line in fh:
             s = line.strip()
@@ -28,10 +30,10 @@ def detect_msa_alphabet(msa_path: Path, zstd_bin: Optional[Path] = None, max_seq
                 if seen > max_seqs:
                     break
             else:
-                if any(ch not in NT_CHARS for ch in s if ch.isalpha()):
-                    nt_only = False
-                    break
-    return "nucleotide" if (seen > 0 and nt_only) else "protein"
+                counts.update(s.upper())
+    if not seen:
+        raise ValueError(f"No FASTA sequences found in {msa_path}")
+    return infer_alphabet(counts)
 
 
 def build_model_flags(tree_model: str, alphabet: str) -> List[str]:
@@ -39,19 +41,40 @@ def build_model_flags(tree_model: str, alphabet: str) -> List[str]:
     m = (tree_model or "auto").strip().lower()
     if m == "auto":
         return ["-nt", "-gtr"] if alphabet == "nucleotide" else ["-lg"]
-    if m in ("gtr", "nt-gtr"):
-        return ["-nt", "-gtr"]
-    if m in ("jc", "nt", "nt-jc"):
-        return ["-nt"]
-    return [f"-{m}"]
+    if m not in {"lg", "jtt", "wag", "gtr", "jc"}:
+        raise ValueError(f"Unknown substitution model {m!r}. Use auto, lg, wag, jtt, gtr or jc.")
+    if (m in {"gtr", "jc"}) != (alphabet == "nucleotide"):
+        raise ValueError(f"Model {m} is incompatible with {alphabet} input. Use --model auto.")
+    return {"gtr": ["-nt", "-gtr"], "jc": ["-nt"], "jtt": [],
+            "lg": ["-lg"], "wag": ["-wag"]}[m]
+
+
+MSA_EXTENSIONS = (".afa", ".fa", ".fasta", ".aln", ".faa", ".fna")
 
 
 def _clean_msa_stem(msa: Path) -> str:
-    name = msa.name
-    for ext in (".zst", ".gz", ".afa", ".fasta", ".fa"):
-        if name.lower().endswith(ext):
-            name = name[: -len(ext)]
-    return name or msa.stem
+    if msa.suffix.lower() in (".gz", ".zst"):
+        msa = msa.with_suffix("")
+    return msa.stem
+
+
+def validate_stems(files: List[Path]) -> None:
+    seen = {}
+    for path in files:
+        key = _clean_msa_stem(path).casefold()
+        if key in seen:
+            raise ValueError(f"MSA output stem collision between {seen[key]} and {path}")
+        seen[key] = path
+
+
+def tree_spec(source: dict, cfg: RunConfig, alphabet: str) -> dict:
+    zstd = cfg.tools.identity("zstd") if source["path"].lower().endswith(".zst") and cfg.tools.zstd else None
+    return stage_spec("tree", [source], cfg.tools.identity(cfg.tree_engine), zstd=zstd,
+                      tree_engine=cfg.tree_engine, tree_model=cfg.tree_model,
+                      msa_mode=cfg.msa_mode, requested_alphabet=cfg.alphabet,
+                      alphabet=alphabet, model_flags=build_model_flags(cfg.tree_model, alphabet),
+                      tree_gamma=cfg.tree_gamma, double_precision=cfg.double_precision,
+                      tree_ext=cfg.tree_ext, threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus))
 
 
 def run_tree_ensemble(
@@ -60,19 +83,20 @@ def run_tree_ensemble(
     cfg: RunConfig,
     *,
     alphabet: Optional[str] = None,
+    from_trim: bool = False,
 ) -> List[Path]:
     """Infer one ML tree per trimmed replicate MSA with multi-GPU scheduling & atomic resume."""
-    binary = cfg.tools.superfasttree if cfg.tree_engine == "superfasttree" else cfg.tools.veryfasttree
-    if binary is None or not binary.is_file():
-        raise FileNotFoundError(
-            f"Tree engine binary '{cfg.tree_engine}' not found. "
-            "Set SUPERPHYLO_SUPERFASTTREE or SUPERPHYLO_VERYFASTTREE."
-        )
+    validate_stems(trimmed_msas)
+    request_gpu = bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA"
+    binary = cfg.tools.require(cfg.tree_engine, gpu=request_gpu)
     if not trimmed_msas:
         raise ValueError("No trimmed MSA files supplied to run_tree_ensemble.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    eff_alphabet = alphabet or detect_msa_alphabet(trimmed_msas[0], zstd_bin=cfg.tools.zstd)
+    log_dir = cfg.output_dir / "work" / "logs" / "trees"
+    eff_alphabet = alphabet or cfg.alphabet
+    if eff_alphabet == "auto":
+        eff_alphabet = detect_msa_alphabet(trimmed_msas[0], zstd_bin=cfg.tools.zstd)
     model_flags = build_model_flags(cfg.tree_model, eff_alphabet)
 
     gpu_ids = parse_gpu_ids(cfg.gpus)
@@ -81,15 +105,23 @@ def run_tree_ensemble(
         gpu_pool = queue.Queue()
         for gid in gpu_ids:
             gpu_pool.put(gid)
-        max_workers = len(gpu_ids)
-    else:
-        max_workers = max(1, cfg.workers)
+
+    total = len(trimmed_msas)
+    max_workers = cfg.effective_workers(total)
+    done_counter = [0]
+    counter_lock = threading.Lock()
 
     def infer_one(msa: Path) -> Path:
         stem = _clean_msa_stem(msa)
         out_nwk = out_dir / f"{stem}.nwk"
         done_json = out_dir / f"{stem}.done.json"
-        if not cfg.force and out_nwk.is_file() and out_nwk.stat().st_size > 0 and done_json.is_file():
+        parent = msa.with_name(f"{stem}.trim.done.json") if from_trim else None
+        spec = tree_spec(stage_input(msa, parent), cfg, eff_alphabet)
+        if not cfg.force and load_checkpoint(done_json, spec, [out_nwk]):
+            with counter_lock:
+                done_counter[0] += 1
+                idx = done_counter[0]
+            log_progress(f"[4/6 Tree] {idx}/{total} {stem} (cached)", quiet=cfg.quiet)
             return out_nwk
 
         gpu_id: Optional[str] = None
@@ -97,11 +129,12 @@ def run_tree_ensemble(
             gpu_id = gpu_pool.get()
         try:
             tmp_nwk = out_dir / f"{stem}.nwk.tmp"
+            tmp_nwk.unlink(missing_ok=True)
             with stage_uncompressed_file(
                 msa,
                 out_dir / "_stage",
                 zstd_bin=cfg.tools.zstd,
-                use_shm=cfg.use_shm,
+                use_shm=cfg.use_shm, quiet=cfg.quiet,
             ) as plain_msa:
                 cmd = [str(binary)] + model_flags
                 if cfg.tree_gamma:
@@ -124,11 +157,11 @@ def run_tree_ensemble(
                 if gpu_id is not None:
                     env["CUDA_VISIBLE_DEVICES"] = gpu_id
 
-                res = run_command(cmd, env=env, check=True)
+                res = run_command(cmd, env=env, check=True, log_file=log_dir / f"{stem}.log")
             tmp_nwk.replace(out_nwk)
-            write_json_atomic(
-                done_json,
-                {
+            save_checkpoint(
+                done_json, spec, [out_nwk],
+                **{
                     "replicate": stem,
                     "engine": cfg.tree_engine,
                     "alphabet": eff_alphabet,
@@ -137,6 +170,14 @@ def run_tree_ensemble(
                     "wall_seconds": round(res.wall_seconds, 4),
                     "tree_path": str(out_nwk),
                 },
+            )
+            with counter_lock:
+                done_counter[0] += 1
+                idx = done_counter[0]
+            gpu_note = f" gpu={gpu_id}" if gpu_id is not None else ""
+            log_progress(
+                f"[4/6 Tree] {idx}/{total} {stem} done in {res.wall_seconds:.1f}s{gpu_note}",
+                quiet=cfg.quiet,
             )
             return out_nwk
         finally:

@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import csv
-import json
 import statistics
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..config import ToolPaths
-from ..runner import run_command
+from ..runner import parse_native_json, run_command
 from .topology import parse_newick
 
-_HEADER_SENTINELS = {"leaf_id", "id", "seq_id", "taxon_id", "tip", "name", "sequence"}
+_HEADER_SENTINELS = {"leaf_id", "id", "seq_id", "taxon_id", "taxon", "tip", "name", "sequence"}
+
+_DETAIL_COLUMNS = [
+    "taxon", "n_leaves", "best_f1", "precision", "recall", "monophyletic",
+    "best_edge_support", "core", "split_off", "interleaved",
+    "ensemble_mono_rate", "ensemble_mean_f1", "top_interleaved_taxa",
+]
 
 
 def _inspect_taxonomy_columns(path: Path) -> Tuple[bool, List[str]]:
@@ -26,14 +31,25 @@ def _inspect_taxonomy_columns(path: Path) -> Tuple[bool, List[str]]:
             cols = s.split("\t")
             if len(cols) < 2:
                 return False, []
-            has_header = (
-                cols[0].strip().lower() in _HEADER_SENTINELS
-                or len(cols) > 2
-            )
-            if has_header:
-                return True, [c.strip() or f"rank_{i}" for i, c in enumerate(cols[1:], start=1)]
-            return False, ["taxon"]
+            if cols[0].strip().lower() in _HEADER_SENTINELS:
+                names = [c.strip() or f"rank_{i}" for i, c in enumerate(cols[1:], start=1)]
+                if len(set(names)) != len(names):
+                    raise ValueError(f"Duplicate taxonomy rank names in {path}")
+                return True, names
+            if len(cols) == 2:
+                return False, ["taxon"]
+            return False, [f"rank_{i}" for i in range(1, len(cols))]
     return False, []
+
+
+def _rank_index(col: str, names: List[str]) -> int:
+    if col.isascii() and col.isdigit():
+        idx = int(col)
+        if 1 <= idx <= len(names):
+            return idx
+    elif col in names:
+        return names.index(col) + 1
+    raise ValueError(f"Unknown --tax-col {col!r}. Choose a rank name or index 1..{len(names)}.")
 
 
 def load_taxonomy_tsv(path: Path, col_index: int = 1, skip_header: bool = False) -> Dict[str, str]:
@@ -87,6 +103,10 @@ def _evaluate_monophyly_python(
 
     active_taxa = sorted([t for t, c in tax_tot.items() if c >= min_clade_size])
     if not active_taxa:
+        if details_tsv is not None:
+            details_tsv.parent.mkdir(parents=True, exist_ok=True)
+            with details_tsv.open("w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh, delimiter="\t").writerow(_DETAIL_COLUMNS)
         return {
             "n_leaves": n_leaves,
             "n_taxa": 0,
@@ -151,11 +171,7 @@ def _evaluate_monophyly_python(
         details_tsv.parent.mkdir(parents=True, exist_ok=True)
         with details_tsv.open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh, delimiter="\t")
-            w.writerow([
-                "taxon", "n_leaves", "best_f1", "precision", "recall", "monophyletic",
-                "best_edge_support", "core", "split_off", "interleaved",
-                "ensemble_mono_rate", "ensemble_mean_f1", "top_interleaved_taxa",
-            ])
+            w.writerow(_DETAIL_COLUMNS)
             for i, tx in enumerate(active_taxa):
                 tot = totals[i]
                 core = best_tp[i]
@@ -198,6 +214,10 @@ def evaluate_monophyly(
     diag_bin: Optional[Path] = None,
 ) -> Dict:
     """Evaluate single-rank unrooted monophyly & clade F1 using C++ kernel or Python fallback."""
+    if details_tsv is not None and any(
+        details_tsv.resolve() == p.resolve() for p in [nwk_path, taxonomy_tsv, *(replicate_trees or [])]
+    ):
+        raise ValueError(f"Taxonomy output conflicts with an input: {details_tsv}")
     binary = diag_bin or ToolPaths.discover().superphylo_diag
     if binary is not None and binary.is_file():
         cmd = [
@@ -212,7 +232,7 @@ def evaluate_monophyly(
             "--min-size",
             str(min_clade_size),
             "--shattered-cut",
-            f"{shattered_cut:.4f}",
+            str(shattered_cut),
         ]
         if details_tsv is not None:
             details_tsv.parent.mkdir(parents=True, exist_ok=True)
@@ -222,17 +242,15 @@ def evaluate_monophyly(
         if replicate_trees:
             cmd += ["--replicates"] + [str(p) for p in replicate_trees]
         res = run_command(cmd, check=True)
-        out = json.loads(res.stdout.strip().splitlines()[-1])
+        out = parse_native_json(res.stdout)
         out["backend"] = "cpp"
+        out["shattered_cut"] = shattered_cut
         if details_tsv is not None:
             out["details_tsv"] = str(details_tsv)
         return out
 
     has_hdr, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
-    if str(col).isdigit():
-        col_idx = int(col)
-    else:
-        col_idx = rank_names.index(col) + 1 if col in rank_names else 1
+    col_idx = _rank_index(str(col), rank_names)
     out = _evaluate_monophyly_python(
         nwk_path,
         taxonomy_tsv,
@@ -242,7 +260,33 @@ def evaluate_monophyly(
         shattered_cut=shattered_cut,
         details_tsv=details_tsv,
     )
-    if details_tsv is not None:
+    out["shattered_cut"] = shattered_cut
+    out["unavailable_metrics"] = ["best_edge_support", "top_interleaved_taxa"]
+    if replicate_trees:
+        from .topology import build_leaf_hash_map, extract_splits
+
+        hmap, total, n = build_leaf_hash_map(nwk_path)
+        scores = []
+        for rep in replicate_trees:
+            extract_splits(rep, hmap, total, n)
+            result = _evaluate_monophyly_python(
+                rep, taxonomy_tsv, col_index=col_idx, skip_header=has_hdr,
+                min_clade_size=min_clade_size, shattered_cut=shattered_cut,
+            )
+            scores.append(result["per_taxon_f1"])
+        out["n_replicates"] = len(scores)
+        if details_tsv is not None and out["n_taxa"]:
+            with details_tsv.open(newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh, delimiter="\t"))
+            for row in rows:
+                values = [score[row["taxon"]] for score in scores]
+                row["ensemble_mono_rate"] = f"{100 * values.count(100.0) / len(values):.2f}"
+                row["ensemble_mean_f1"] = f"{statistics.mean(values):.4f}"
+            with details_tsv.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]), delimiter="\t")
+                writer.writeheader()
+                writer.writerows(rows)
+    if details_tsv is not None and details_tsv.is_file():
         out["details_tsv"] = str(details_tsv)
     return out
 
@@ -260,31 +304,28 @@ def evaluate_taxonomy_multi_rank(
     diag_bin: Optional[Path] = None,
 ) -> Dict:
     """Evaluate 1 or all taxonomy ranks from a 2-column or multi-column TSV."""
-    has_hdr, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
+    _, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
     if not rank_names:
-        return {"ranks": {}}
-
-    # Determine which (rank_name, col_spec) pairs to evaluate
-    targets: List[Tuple[str, str]] = []
-    if tax_col.lower() == "all":
-        for idx, rname in enumerate(rank_names, start=1):
-            col_spec = rname if has_hdr else str(idx)
-            targets.append((rname, col_spec))
-    elif tax_col.isdigit():
-        idx = int(tax_col)
-        rname = rank_names[idx - 1] if 1 <= idx <= len(rank_names) else f"col_{idx}"
-        targets.append((rname, str(idx)))
-    else:
-        targets.append((tax_col, tax_col))
-
+        raise ValueError(f"Expected leaf IDs and at least one taxonomy rank in {taxonomy_tsv}")
+    # Allocate names for every rank, so selecting a single column gives the same path.
+    selected = None if tax_col.lower() == "all" else _rank_index(tax_col, rank_names)
     ranks_out: Dict[str, Dict] = {}
-    for rname, col_spec in targets:
-        safe_name = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in rname)
+    used = set()
+    for idx, rname in enumerate(rank_names, start=1):
+        base = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in rname)[:50]
+        safe_name = base
+        suffix = 1
+        while safe_name.casefold() in used:
+            suffix += 1
+            safe_name = f"{base}_{suffix}"
+        used.add(safe_name.casefold())
+        if selected is not None and selected != idx:
+            continue
         det_path = (out_dir / f"taxonomy_{safe_name}.tsv") if out_dir is not None else None
         ranks_out[rname] = evaluate_monophyly(
             nwk_path,
             taxonomy_tsv,
-            col=col_spec,
+            col=str(idx),
             min_clade_size=min_clade_size,
             shattered_cut=shattered_cut,
             replicate_trees=replicate_trees,
@@ -294,9 +335,11 @@ def evaluate_taxonomy_multi_rank(
         )
 
     # Preserve single-rank top-level convenience keys when only 1 rank exists
-    if len(targets) == 1:
-        only = dict(ranks_out[targets[0][0]])
-        only["rank"] = targets[0][0]
+    first = next(iter(ranks_out))
+    if len(ranks_out) == 1:
+        only = dict(ranks_out[first])
+        only["rank"] = first
         only["ranks"] = ranks_out
         return only
-    return {"ranks": ranks_out}
+    return {"ranks": ranks_out, "shattered_cut": shattered_cut, "backend": ranks_out[first]["backend"],
+            "unavailable_metrics": ranks_out[first].get("unavailable_metrics", [])}

@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
-from .analysis.topology import build_leaf_hash_map
+from .analysis.topology import build_leaf_hash_map, inspect_tree, normalized_rf, parse_newick_full
 from .config import ToolPaths
-from .runner import run_command, stage_uncompressed_file, write_json_atomic
+from .runner import log_progress, parse_native_json, run_command, stage_uncompressed_file, write_json_atomic
 from .tree import build_model_flags
 
 _NEWICK_META = set(" \t\r\n(),:;[]'\"")
@@ -50,7 +49,7 @@ def build_consensus(
     if strict_binary:
         cmd.append("--strict-binary")
     else:
-        cmd += ["--collapse-exact", str(collapse_exact), "--collapse-proj", f"{collapse_proj:.4f}"]
+        cmd += ["--collapse-exact", str(collapse_exact), "--collapse-proj", str(collapse_proj)]
     if threads is not None and threads > 0:
         cmd += ["--threads", str(threads)]
     if edge_table is not None:
@@ -58,109 +57,17 @@ def build_consensus(
         cmd += ["--edge-table", str(edge_table)]
 
     tmp_nwk = out_nwk.with_suffix(out_nwk.suffix + ".tmp")
+    if any(out_nwk.resolve() == p.resolve() for p in tree_paths):
+        raise ValueError(f"Consensus destination conflicts with input {out_nwk}")
+    if edge_table is not None and edge_table.resolve() == out_nwk.resolve():
+        raise ValueError("Edge table and consensus tree must have different paths")
     cmd += [str(tmp_nwk)] + [str(p) for p in tree_paths]
     res = run_command(cmd, env=env, check=True)
+    meta = parse_native_json(res.stdout)
     tmp_nwk.replace(out_nwk)
-
-    meta = json.loads(res.stdout.strip().splitlines()[-1])
     if stats_json is not None:
         write_json_atomic(stats_json, meta)
     return meta
-
-
-def _parse_newick_full(path: Path) -> Tuple[int, List[List[int]], List[str], List[Optional[str]], List[Optional[str]]]:
-    """Parse Newick preserving leaf labels, internal supports, and exact branch-length strings."""
-    s = path.read_text(encoding="utf-8", errors="replace").strip()
-    if s.endswith(";"):
-        s = s[:-1]
-    children: List[List[int]] = [[]]
-    parent: List[int] = [-1]
-    labels: List[str] = [""]
-    supports: List[Optional[str]] = [None]
-    lengths: List[Optional[str]] = [None]
-
-    def new_node(p: int) -> int:
-        idx = len(children)
-        children.append([])
-        parent.append(p)
-        labels.append("")
-        supports.append(None)
-        lengths.append(None)
-        children[p].append(idx)
-        return idx
-
-    cur = 0
-    i, n = 0, len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "(":
-            cur = new_node(cur)
-            i += 1
-        elif ch == ",":
-            cur = parent[cur]
-            cur = new_node(cur)
-            i += 1
-        elif ch == ")":
-            cur = parent[cur]
-            i += 1
-            j = i
-            while j < n and s[j] not in ",)();":
-                j += 1
-            tok = s[i:j].strip()
-            if tok:
-                if ":" in tok:
-                    sup, bl = tok.split(":", 1)
-                    if sup.strip():
-                        supports[cur] = sup.strip()
-                    if bl.strip():
-                        lengths[cur] = bl.strip()
-                else:
-                    supports[cur] = tok
-            i = j
-        elif ch.isspace():
-            i += 1
-        else:
-            if ch in "'\"":
-                q = ch
-                i += 1
-                buf = []
-                while i < n:
-                    if s[i] == q:
-                        if i + 1 < n and s[i + 1] == q:
-                            buf.append(q)
-                            i += 2
-                            continue
-                        i += 1
-                        break
-                    buf.append(s[i])
-                    i += 1
-                labels[cur] = "".join(buf)
-                while i < n and s[i].isspace():
-                    i += 1
-                if i < n and s[i] == ":":
-                    i += 1
-                    j = i
-                    while j < n and s[j] not in ",)();":
-                        j += 1
-                    lengths[cur] = s[i:j].strip()
-                    i = j
-            else:
-                j = i
-                while j < n and s[j] not in ",)();":
-                    j += 1
-                tok = s[i:j].strip()
-                if ":" in tok:
-                    lbl, bl = tok.rsplit(":", 1)
-                    labels[cur] = lbl.strip()
-                    lengths[cur] = bl.strip()
-                else:
-                    labels[cur] = tok
-                i = j
-
-    root = 0
-    while len(children[root]) == 1 and labels[root] == "":
-        root = children[root][0]
-    return root, children, labels, supports, lengths
 
 
 def _transfer_supports_python(topology_nwk: Path, support_nwk: Path, out_nwk: Path) -> Dict:
@@ -168,6 +75,8 @@ def _transfer_supports_python(topology_nwk: Path, support_nwk: Path, out_nwk: Pa
     hmap, h_all, n_leaves = build_leaf_hash_map(topology_nwk)
 
     def node_keys(root, children, labels):
+        if {labels[i] for i, c in enumerate(children) if not c} != hmap.keys():
+            raise ValueError("Leaf set mismatch during support transfer")
         order = []
         st = [root]
         while st:
@@ -189,7 +98,7 @@ def _transfer_supports_python(topology_nwk: Path, support_nwk: Path, out_nwk: Pa
                 cnts[u] = c
         return order, xors, cnts
 
-    s_root, s_ch, s_lbl, s_sup, _ = _parse_newick_full(support_nwk)
+    s_root, s_ch, s_lbl, s_sup, _ = parse_newick_full(support_nwk)
     s_order, s_xor, s_cnt = node_keys(s_root, s_ch, s_lbl)
     sup_map: Dict[int, str] = {}
     for u in s_order:
@@ -199,7 +108,7 @@ def _transfer_supports_python(topology_nwk: Path, support_nwk: Path, out_nwk: Pa
             key = x if x < comp else comp
             sup_map[key] = s_sup[u]
 
-    t_root, t_ch, t_lbl, _, t_len = _parse_newick_full(topology_nwk)
+    t_root, t_ch, t_lbl, _, t_len = parse_newick_full(topology_nwk)
     t_order, t_xor, t_cnt = node_keys(t_root, t_ch, t_lbl)
     new_sup: List[Optional[str]] = [None] * len(t_ch)
     matched = 0
@@ -258,6 +167,8 @@ def transfer_supports(
     diag_bin: Optional[Path] = None,
 ) -> Dict:
     """Transfer exact split supports (e.g. SuperMRE EBC) onto a branch-length-refitted tree."""
+    if out_nwk.resolve() in {topology_nwk.resolve(), support_nwk.resolve()}:
+        raise ValueError(f"Support destination conflicts with input {out_nwk}")
     binary = diag_bin or ToolPaths.discover().superphylo_diag
     if binary is not None and binary.is_file():
         out_nwk.parent.mkdir(parents=True, exist_ok=True)
@@ -275,11 +186,24 @@ def transfer_supports(
             ],
             check=True,
         )
+        meta = parse_native_json(res.stdout)
         tmp.replace(out_nwk)
-        meta = json.loads(res.stdout.strip().splitlines()[-1])
         meta["out_nwk"] = str(out_nwk)
         return meta
     return _transfer_supports_python(topology_nwk, support_nwk, out_nwk)
+
+
+MULTIFURCATION_REASON = (
+    "Consensus tree contains multifurcations; use --strict-binary to enable ML branch-length refitting."
+)
+
+
+def _verify_refit(original: Path, candidate: Path, n_leaves: int) -> None:
+    try:
+        if inspect_tree(candidate)["n_leaves"] != n_leaves or normalized_rf(original, candidate) != 0.0:
+            raise RuntimeError(f"Refit changed the leaf count or topology in {candidate}")
+    except (OSError, ValueError, KeyError) as exc:
+        raise RuntimeError(f"Invalid refit topology in {candidate}: {exc}") from exc
 
 
 def refit_branch_lengths(
@@ -298,17 +222,26 @@ def refit_branch_lengths(
     diag_bin: Optional[Path] = None,
     zstd_bin: Optional[Path] = None,
     use_shm: bool = True,
+    quiet: bool = False,
+    log_file: Optional[Path] = None,
 ) -> Dict:
     """Optimize ML branch lengths on the fixed consensus topology while preserving EBC supports."""
     out_nwk.parent.mkdir(parents=True, exist_ok=True)
+    if out_nwk.resolve() in {consensus_nwk.resolve(), trimmed_msa.resolve()}:
+        raise ValueError(f"Refit destination conflicts with input {out_nwk}")
+    topology = inspect_tree(consensus_nwk)
+    if not topology["is_strictly_binary"]:
+        log_progress("Warning: " + MULTIFURCATION_REASON, quiet=quiet)
+        return {"status": "skipped", "reason": MULTIFURCATION_REASON}
     raw_mllen = out_nwk.with_suffix(".raw_mllen.nwk")
+    raw_mllen.unlink(missing_ok=True)
     model_flags = build_model_flags(model, alphabet)
 
     with stage_uncompressed_file(
         trimmed_msa,
         out_nwk.parent / "_stage",
         zstd_bin=zstd_bin,
-        use_shm=use_shm,
+        use_shm=use_shm, quiet=quiet,
     ) as plain_msa:
         cmd = [str(tree_bin), "-nome", "-mllen", "-intree", str(consensus_nwk)] + model_flags
         if gamma:
@@ -326,12 +259,20 @@ def refit_branch_lengths(
         env["OMP_NUM_THREADS"] = str(threads)
         if gpu_id is not None:
             env["CUDA_VISIBLE_DEVICES"] = gpu_id
-        res = run_command(cmd, env=env, check=True)
+        res = run_command(cmd, env=env, check=True, log_file=log_file or out_nwk.parent / "logs" / "refit.log")
 
-    # Transfer SuperMRE EBC supports back onto the branch-length-refitted tree!
-    xfer = transfer_supports(raw_mllen, consensus_nwk, out_nwk, diag_bin=diag_bin)
+    _verify_refit(consensus_nwk, raw_mllen, topology["n_leaves"])
+    candidate = out_nwk.with_suffix(".candidate.nwk")
+    xfer = transfer_supports(raw_mllen, consensus_nwk, candidate, diag_bin=diag_bin)
+    matched, internal = xfer.get("matched_supports"), xfer.get("internal_nodes")
+    if matched != internal or not isinstance(internal, int) or internal < topology["n_internal_splits"]:
+        raise RuntimeError(f"Incomplete support transfer after refit: matched {matched} of {internal} internal nodes")
+    _verify_refit(consensus_nwk, candidate, topology["n_leaves"])
+    candidate.replace(out_nwk)
     raw_mllen.unlink(missing_ok=True)
     return {
+        "status": "completed",
+        "normalized_rf": 0.0,
         "out_nwk": str(out_nwk),
         "wall_seconds": round(res.wall_seconds, 3),
         "model_flags": model_flags,

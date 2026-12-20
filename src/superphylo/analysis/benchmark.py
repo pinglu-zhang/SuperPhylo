@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Dict, Optional
 
 from ..config import ToolPaths
-from ..runner import run_command
+from ..runner import parse_native_json, run_command
 from .topology import build_leaf_hash_map, extract_splits
 
 
@@ -26,21 +25,22 @@ def evaluate_against_reference(
     diag_bin: Optional[Path] = None,
 ) -> Dict:
     """Score predicted Newick topology against a reference truth tree (relative 1%/5% default)."""
+    use_abs = mid_cut is not None and deep_cut is not None
+    thresholds = ({"mid_cut": mid_cut, "deep_cut": deep_cut} if use_abs else
+                  {"mid_frac": mid_frac, "deep_frac": deep_frac})
     binary = diag_bin or ToolPaths.discover().superphylo_diag
     if binary is not None and binary.is_file():
         cmd = [str(binary), "benchmark", "--tree", str(pred_nwk), "--truth", str(truth_nwk)]
-        if mid_cut is not None and deep_cut is not None:
+        if use_abs:
             cmd += ["--mid-cut", str(mid_cut), "--deep-cut", str(deep_cut)]
         else:
-            cmd += ["--mid-frac", f"{mid_frac:.6f}", "--deep-frac", f"{deep_frac:.6f}"]
+            cmd += ["--mid-frac", str(mid_frac), "--deep-frac", str(deep_frac)]
         res = run_command(cmd, check=True)
-        return json.loads(res.stdout.strip().splitlines()[-1])
+        return {**parse_native_json(res.stdout), "thresholds": thresholds, "backend": "cpp"}
 
     hmap, h_all, n_leaves = build_leaf_hash_map(truth_nwk)
     truth_splits = extract_splits(truth_nwk, hmap, h_all, n_leaves)
     pred_splits = extract_splits(pred_nwk, hmap, h_all, n_leaves)
-
-    use_abs = mid_cut is not None and deep_cut is not None
 
     def tier_of(sz: int) -> str:
         if use_abs:
@@ -85,6 +85,8 @@ def evaluate_against_reference(
         }
 
     return {
+        "backend": "python",
+        "unavailable_metrics": ["elapsed_s"],
         "n_leaves": n_leaves,
         "truth_splits": nt,
         "pred_splits": np_,
@@ -96,6 +98,7 @@ def evaluate_against_reference(
         "precision": round(prec, 4),
         "f1": round(f1, 4),
         "stratification": "absolute" if use_abs else "relative",
+        "thresholds": thresholds,
         "tiers": tiers,
         "shallow": tiers["shallow"]["recall"],
         "mid": tiers["mid"]["recall"],

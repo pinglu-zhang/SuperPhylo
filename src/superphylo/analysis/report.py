@@ -1,4 +1,4 @@
-"""Structured TSV/JSON exports and publication-ready Markdown diagnostic report generator."""
+"""Structured TSV/JSON exports and Markdown diagnostic report generator."""
 
 from __future__ import annotations
 
@@ -40,27 +40,46 @@ def _tbe_verdict(pert_tbe_tol: float) -> str:
     return "Partial / Mixed"
 
 
+def _pct(value: float) -> str:
+    return f"{100 * value:g}%"
+
+
 def _render_diag_table(title: str, diag: Dict) -> List[str]:
+    thresholds = diag.get("thresholds", {})
+    mid = _pct(thresholds.get("mid_frac", 0.01))
+    deep = _pct(thresholds.get("deep_frac", 0.05))
+    green = _pct(thresholds.get("ebc_green", 0.90))
+    red = _pct(thresholds.get("ebc_red", 0.20))
+    sh_gold = _pct(thresholds.get("sh_gold", 0.90))
+    sh_red = _pct(thresholds.get("sh_red", 0.95))
+    kind = diag.get("support_kind", "sh")
     lines = [
-        f"### {title}",
-        "",
-        f"- Leaves: `{diag.get('n_leaves', 0):,}` | Replicates: `{diag.get('n_replicates', 0)}` | Target Splits: `{diag.get('n_target_splits', 0):,}`",
-        "",
-        "| Depth Tier | Total | Gold (EBC≥90%&SH≥90%) | Green (EBC≥90%) | Yellow (20–90%) | Red-SH (SH≥95%&EBC<20%) | Red% among SH≥95% | Mean EBC | Pert-TBE Eval / True Conflict |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"### {title}", "",
+        f"{diag.get('n_leaves', 0):,} leaves, {diag.get('n_replicates', 0)} replicates, "
+        f"{diag.get('n_target_splits', 0):,} target splits. Internal support kind is `{kind}`.", "",
+        f"Green includes EBC ≥ {green}. Yellow covers {red} ≤ EBC < {green}.",
     ]
-    tiers = diag.get("tiers", {})
-    labels = {
-        "shallow": "Shallow (<1%)",
-        "mid": "Mid (1%–5%)",
-        "deep": "Deep (≥5%)",
-    }
-    for key in ("shallow", "mid", "deep"):
-        t = tiers.get(key, {})
+    if diag.get("unavailable_metrics"):
+        lines.append("Unavailable with the Python backend: " + ", ".join(diag["unavailable_metrics"]))
+    if kind == "sh":
+        lines.append(f"Gold is the subset of green with SH ≥ {sh_gold}. "
+                     f"Red-SH requires SH ≥ {sh_red} and EBC < {red}.")
+    else:
+        lines.append("These labels supply no independent SH-like support. Gold and Red-SH are unavailable.")
+    lines.extend([
+        "",
+        "| Depth tier | Total | Gold | Green (incl. Gold) | Yellow | Red-SH | Red among high SH | Mean EBC | TBE evaluated / true conflict |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    labels = {"shallow": f"Shallow (<{mid})", "mid": f"Mid ({mid}–<{deep})", "deep": f"Deep (≥{deep})"}
+    for key, label in labels.items():
+        t = diag.get("tiers", {}).get(key, {})
+        gold = f"{t.get('gold', 0):,}" if kind == "sh" else "n/a"
+        flags = f"{t.get('red_sh', 0):,}" if kind == "sh" else "n/a"
+        rate = f"{t.get('red_pct_among_sh95', 0.0):.2f}%" if kind == "sh" and t.get("sh_ge_95") else "n/a"
         lines.append(
-            f"| {labels[key]} | {t.get('total', 0):,} | {t.get('gold', 0):,} | "
-            f"{t.get('green', 0):,} | {t.get('yellow', 0):,} | **{t.get('red_sh', 0):,}** | "
-            f"{t.get('red_pct_among_sh95', 0.0):.2f}% | {t.get('mean_ebc', 0.0):.4f} | "
+            f"| {label} | {t.get('total', 0):,} | {gold} | {t.get('green', 0):,} | "
+            f"{t.get('yellow', 0):,} | {flags} | {rate} | {t.get('mean_ebc', 0.0):.4f} | "
             f"{t.get('tbe_evaluated', 0):,} / {t.get('tbe_true_conflict', 0):,} |"
         )
     lines.append("")
@@ -80,6 +99,16 @@ def generate_markdown_report(
     # 1. Overview
     lines.append("## 1. Overview")
     lines.append("")
+    if "input_sequences" in summary:
+        lines.extend([
+            "| Input sequences | Representative sequences | Duplicate sequences removed | Output tree leaves | Leaf set |",
+            "| ---: | ---: | ---: | ---: | :--- |",
+            f"| {summary['input_sequences']:,} | {summary['representative_sequences']:,} | "
+            f"{summary['duplicate_sequences_removed']:,} | {summary['output_tree_leaves']:,} | {summary['leaf_set']} |",
+            "",
+        ])
+        if summary["leaf_set"] == "representatives":
+            lines.append("Only representatives appear in the tree. See `work/qc/dedup_map.tsv` for membership.")
     if "output_tree" in summary:
         lines.append(f"- **Output Tree**: `{summary['output_tree']}`")
     if "topology" in summary:
@@ -94,27 +123,22 @@ def generate_markdown_report(
         lines.append(
             f"- **SuperMRE Consensus**: `R = {sm.get('n_trees')}` replicates, "
             f"`MRC = {sm.get('mrc_splits', 0):,}`, `Final = {sm.get('mre_splits', 0):,}`, "
-            f"`Collapsed (Proj20) = {sm.get('collapsed_splits', 0):,}` in `{sm.get('elapsed_s', 0.0):.3f} s`"
+            f"`Collapsed = {sm.get('collapsed_splits', 0):,}` in `{sm.get('elapsed_s', 0.0):.3f} s`"
         )
     if "refit" in summary:
         rf = summary["refit"]
-        lines.append(
-            f"- **ML Branch-Length Refit**: `{rf.get('matched_supports', 0):,}` / "
-            f"`{rf.get('internal_nodes', 0):,}` EBC supports preserved (`{rf.get('wall_seconds', 0.0):.2f} s`)"
-        )
+        if rf.get("status") == "skipped":
+            lines.append(f"- ML branch-length refit was skipped. {rf['reason']}")
+        else:
+            lines.append(f"- ML branch-length refit preserved {rf['matched_supports']:,} of "
+                         f"{rf['internal_nodes']:,} EBC supports with unchanged topology.")
     lines.append("")
 
     # 2. Depth-Stratified EBC vs SH Diagnostics
     diag_cons = summary.get("diagnostics_consensus") or summary.get("diagnostics")
     diag_single = summary.get("diagnostics_single_tree")
     if diag_cons or diag_single:
-        lines.append("## 2. Depth-Stratified Ensemble Diagnostics (EBC vs SH-like)")
-        lines.append("")
-        lines.append(
-            "> Calibrated on 38 simulated datasets (1.54M edges): **Gold** (`EBC ≥ 90% & SH ≥ 90%`, deep precision ~98.4%), "
-            "**Green** (`EBC ≥ 90%`, deep precision ~95.9%), **Red-SH** (`SH ≥ 95% & EBC < 20%`, deep observed FDP ~95.1%–97.6%)."
-        )
-        lines.append("")
+        lines.extend(["## 2. Depth-Stratified Ensemble Diagnostics", ""])
         if diag_single:
             lines.extend(_render_diag_table("Single-Tree Representative (T*)", diag_single))
         if diag_cons:
@@ -123,14 +147,19 @@ def generate_markdown_report(
 
         # Top Red Flags from single tree (most informative) or target tree
         rf_dir = single_diag_dir if (single_diag_dir and (single_diag_dir / "red_flags.tsv").is_file()) else diag_dir
-        if rf_dir is not None:
+        flag_diag = diag_single if rf_dir == single_diag_dir and diag_single else diag_cons
+        if rf_dir is not None and flag_diag:
+            thresholds = flag_diag.get("thresholds", {})
             red_rows = _read_tsv_rows(rf_dir / "red_flags.tsv")
             mid_deep_red = [r for r in red_rows if r.get("depth_tier") in ("deep", "mid")]
             mid_deep_red.sort(key=lambda r: (-int(r.get("clade_size", "0")), float(r.get("ebc", "1"))))
-            if mid_deep_red:
-                lines.append("### Top Mid/Deep Red-Flag Splits (`SH ≥ 95% & EBC < 20%`)")
+            if mid_deep_red and flag_diag.get("support_kind", "sh") == "sh":
+                sh = _pct(thresholds.get("sh_red", 0.95))
+                ebc = _pct(thresholds.get("ebc_red", 0.20))
+                tol = _pct(thresholds.get("tbe_max_frac", 0.05))
+                lines.append(f"### Top Mid/Deep Red-Flag Splits (SH ≥ {sh} and EBC < {ebc})")
                 lines.append("")
-                lines.append("| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Pert-TBE (≤5% rogue) | Verdict |")
+                lines.append(f"| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Pert-TBE (≤{tol} rogue) | Verdict |")
                 lines.append("| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
                 for r in mid_deep_red[:20]:
                     ptol = float(r.get("pert_tbe_tol", "-1"))
@@ -144,7 +173,8 @@ def generate_markdown_report(
                     )
                 lines.append("")
 
-            rogue_rows = _read_tsv_rows(rf_dir / "rogue_taxa.tsv", limit=15)
+            rogue_rows = (_read_tsv_rows(rf_dir / "rogue_taxa.tsv", limit=15)
+                          if flag_diag.get("compute_tbe", True) else [])
             if rogue_rows:
                 lines.append("### Top Rogue Taxa (Mid/Deep Low-EBC Transfer Attribution)")
                 lines.append("")
@@ -173,14 +203,17 @@ def generate_markdown_report(
         lines.append("")
 
         for rname, rinfo in ranks.items():
+            cutoff = rinfo.get("shattered_cut", tax.get("shattered_cut", summary.get("shattered_cut", 0.80)))
+            lines.append(f"Shattered clades in {rname} have best F1 < {_pct(cutoff)}.")
+            lines.append("")
             det_path_s = rinfo.get("details_tsv")
             if not det_path_s:
                 continue
             det_rows = _read_tsv_rows(Path(det_path_s))
-            shattered = [r for r in det_rows if float(r.get("best_f1", "100")) < 80.0]
+            shattered = [r for r in det_rows if float(r.get("best_f1", "100")) < 100 * cutoff]
             shattered.sort(key=lambda r: float(r.get("best_f1", "100")))
             if shattered:
-                lines.append(f"### Shattered Clades in `{rname}` (`Best F1 < 80%`)")
+                lines.append(f"### Shattered Clades in `{rname}` (`Best F1 < {_pct(cutoff)}`)")
                 lines.append("")
                 lines.append("| Taxon | N | Best F1 | Core | Split-Off | Interleaved | Ens Mono% | Top Interleaved Taxa |")
                 lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
@@ -206,6 +239,14 @@ def generate_markdown_report(
             f"(stratification: `{bench.get('stratification', 'relative')}`)"
         )
         lines.append("")
+        limits = bench.get("thresholds", {})
+        if "mid_cut" in limits and "deep_cut" in limits:
+            lines.append(f"Mid and deep tiers begin at {limits['mid_cut']} and {limits['deep_cut']} leaves.")
+            lines.append("")
+        elif "mid_frac" in limits and "deep_frac" in limits:
+            lines.append(f"Mid and deep tiers begin at {_pct(limits['mid_frac'])} and "
+                         f"{_pct(limits['deep_frac'])} of leaves.")
+            lines.append("")
         tiers = bench.get("tiers", {})
         if tiers:
             lines.append("| Depth Tier | Truth Splits | Pred Splits | Shared | Recall | Precision | F1 |")

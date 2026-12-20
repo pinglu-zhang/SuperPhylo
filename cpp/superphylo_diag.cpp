@@ -1,8 +1,10 @@
 // superphylo-diag: Native C++17 + OpenMP diagnostic, scoring, support-transfer,
-// and streaming MSA trimming kernel for SuperPhylo (scales to 500,000+ leaves).
+// and streaming MSA trimming kernel for SuperPhylo.
 // g++ -O3 -std=c++17 -fopenmp -Wall -Wextra superphylo_diag.cpp -o bin/superphylo-diag
+#include "checked_io.h"
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -145,7 +147,8 @@ struct NewickParser {
                 char c = data[++pos];
                 depth += (c == '[') - (c == ']');
             }
-            if (pos < data.size()) ++pos;
+            if (depth) throw runtime_error("Unclosed Newick comment in " + path);
+            ++pos;
         }
         return '\0';
     }
@@ -161,29 +164,32 @@ struct NewickParser {
                 if (a == c) ++pos;
                 name += a;
             }
-            return name;
+            throw runtime_error("Unclosed quoted label in " + path);
         }
         size_t begin = pos;
         while (pos < data.size() && data[pos] != ':' && data[pos] != ',' &&
-               data[pos] != ')' && data[pos] != ';' && data[pos] != '[') ++pos;
+               data[pos] != '(' && data[pos] != ')' && data[pos] != ';' && data[pos] != '[') ++pos;
         size_t end = pos;
         while (end > begin && (unsigned char)data[end - 1] <= ' ') --end;
-        return data.substr(begin, end - begin);
+        string token = data.substr(begin, end - begin);
+        if (token.find_first_of(" \t\r\n]") != string::npos)
+            throw runtime_error("Malformed Newick label in " + path);
+        return token;
     }
 
     double read_length() {
         if (peek() != ':') return -1.0;
         ++pos;
         peek();
-        if (pos >= data.size()) return -1.0;
+        if (pos >= data.size()) throw runtime_error("Missing branch length in " + path);
         const char *a = data.data() + pos;
         double val = -1.0;
         auto res = from_chars(a + (*a == '+'), data.data() + data.size(), val);
-        if (res.ptr > a) {
+        if (res.ec == errc{} && isfinite(val)) {
             pos = (size_t)(res.ptr - data.data());
             return max(0.0, val);
         }
-        return -1.0;
+        throw runtime_error("Invalid branch length in " + path);
     }
 
     RootedTree parse(Taxa &taxa, bool define_taxa) {
@@ -204,9 +210,19 @@ struct NewickParser {
         vector<int> tip_nodes;
         vector<string> tip_names;
 
+        auto malformed = [&]() { throw runtime_error("Malformed or truncated Newick in " + path); };
+        if (peek() != '(') malformed();
+        bool need_child = true;
         while (true) {
             char c = peek();
-            if (c == '\0' || c == ';') break;
+            if (c == '\0') malformed();
+            if (c == ';') {
+                ++pos;
+                if (need_child || cur != 0 || peek() || pos != data.size()) malformed();
+                break;
+            }
+            if (need_child == (c == ',' || c == ')')) malformed();
+            need_child = c == '(' || c == ',';
             if (c == '(') {
                 ++pos;
                 cur = make_node(cur);
@@ -231,6 +247,7 @@ struct NewickParser {
             } else {
                 string lbl = read_label();
                 t.raw_label[cur] = lbl;
+                if (lbl.empty()) malformed();
                 tip_nodes.push_back(cur);
                 tip_names.push_back(lbl);
                 t.length[cur] = read_length();
@@ -268,11 +285,13 @@ struct NewickParser {
                                 to_string(taxa.names.size()) + ", got " + to_string(n));
         }
 
+        vector<char> seen(n, 0);
         for (int i = 0; i < n; ++i) {
             auto it = taxa.id.find(tip_names[i]);
             if (it == taxa.id.end()) {
                 throw runtime_error("Leaf '" + tip_names[i] + "' not found in reference taxa (" + path + ")");
             }
+            if (seen[it->second]++) throw runtime_error("Duplicate leaf " + tip_names[i] + " in " + path);
             t.leaf_id[tip_nodes[i]] = it->second;
         }
 
@@ -397,8 +416,8 @@ struct DiagTierStats {
 };
 
 static int cmd_diagnose(int argc, char **argv) {
-    string target_path;
-    vector<string> rep_paths;
+    string target_path, support_kind = "sh";
+    vector<string> rep_paths, list_paths;
     string out_dir;
     double mid_frac = 0.01;
     double deep_frac = 0.05;
@@ -414,28 +433,46 @@ static int cmd_diagnose(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         string a = argv[i];
         if (a == "--tree" && i + 1 < argc) target_path = argv[++i];
+        else if (a == "--support-kind" && i + 1 < argc) support_kind = argv[++i];
         else if ((a == "-o" || a == "--out-dir") && i + 1 < argc) out_dir = argv[++i];
-        else if (a == "--mid-frac" && i + 1 < argc) mid_frac = stod(argv[++i]);
-        else if (a == "--deep-frac" && i + 1 < argc) deep_frac = stod(argv[++i]);
-        else if (a == "--sh-red" && i + 1 < argc) sh_red = stod(argv[++i]);
-        else if (a == "--ebc-red" && i + 1 < argc) ebc_red = stod(argv[++i]);
-        else if (a == "--ebc-green" && i + 1 < argc) ebc_green = stod(argv[++i]);
-        else if (a == "--sh-gold" && i + 1 < argc) sh_gold = stod(argv[++i]);
-        else if (a == "--tbe-max-frac" && i + 1 < argc) tbe_max_frac = stod(argv[++i]);
-        else if (a == "--tbe-max-edges" && i + 1 < argc) tbe_max_edges = stoi(argv[++i]);
+        else if (a == "--mid-frac" && i + 1 < argc) mid_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--deep-frac" && i + 1 < argc) deep_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--sh-red" && i + 1 < argc) sh_red = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--ebc-red" && i + 1 < argc) ebc_red = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--ebc-green" && i + 1 < argc) ebc_green = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--sh-gold" && i + 1 < argc) sh_gold = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--tbe-max-frac" && i + 1 < argc) tbe_max_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--tbe-max-edges" && i + 1 < argc) tbe_max_edges = parse_int_arg(a, argv[++i]);
         else if (a == "--no-tbe") compute_tbe = false;
-        else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = stoi(argv[++i]);
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = parse_int_arg(a, argv[++i]);
         else if (a == "--replicates") {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 string item = argv[++i];
-                if (!item.empty() && item[0] == '@') append_list_file(item.substr(1), rep_paths);
+                if (!item.empty() && item[0] == '@') {
+                    list_paths.push_back(item.substr(1));
+                    append_list_file(list_paths.back(), rep_paths);
+                }
                 else rep_paths.push_back(item);
             }
         } else if (a == "-l" || a == "--list") {
-            if (i + 1 < argc) append_list_file(argv[++i], rep_paths);
+            if (i + 1 >= argc) throw runtime_error("Missing tree list");
+            list_paths.push_back(argv[++i]);
+            append_list_file(list_paths.back(), rep_paths);
         } else {
             throw runtime_error("Unknown option for diagnose: " + a);
         }
+    }
+    if (mid_frac >= deep_frac || ebc_red > ebc_green)
+        throw runtime_error("Require --mid-frac < --deep-frac and --ebc-red <= --ebc-green");
+    if (support_kind != "sh" && support_kind != "ebc" &&
+        support_kind != "bootstrap" && support_kind != "unknown")
+        throw runtime_error("Expected --support-kind sh, ebc, bootstrap or unknown");
+    if (!out_dir.empty()) {
+        list_paths.push_back(target_path);
+        list_paths.insert(list_paths.end(), rep_paths.begin(), rep_paths.end());
+        check_outputs(list_paths, {out_dir + "/edges_diagnostics.tsv", out_dir + "/red_flags.tsv",
+                      out_dir + "/depth_summary.tsv", out_dir + "/diagnostics_summary.json",
+                      compute_tbe ? out_dir + "/rogue_taxa.tsv" : ""});
     }
     if (target_path.empty() || rep_paths.empty()) {
         throw runtime_error("diagnose requires --tree <target.nwk> and --replicates <r1 ... | @list>");
@@ -453,6 +490,9 @@ static int cmd_diagnose(int argc, char **argv) {
     int r = (int)rep_paths.size();
 
     vector<SplitInfo> target_splits = extract_unique_splits(target, taxa);
+    if (support_kind != "sh") {
+        for (auto &split : target_splits) split.sh = -1.0;
+    }
     int ns = (int)target_splits.size();
 
     unordered_map<Key128, int, Key128Hash> target_map;
@@ -652,7 +692,7 @@ static int cmd_diagnose(int argc, char **argv) {
         else if (light[i] == "RED_SH") ++st.red_sh;
         else ++st.unsupported;
 
-        if (target_splits[i].sh >= sh_red) {
+        if (target_splits[i].sh >= 0 && target_splits[i].sh >= sh_red) {
             ++st.sh_high;
             if (ebc[i] < ebc_red) ++st.sh_high_red;
         }
@@ -688,6 +728,9 @@ static int cmd_diagnose(int argc, char **argv) {
             if (light[i] == "RED_SH") f_red << buf << '\t' << la_s << '\t' << lb_s << '\n';
         }
 
+        finish_output(f_all, out_dir + "/edges_diagnostics.tsv");
+        finish_output(f_red, out_dir + "/red_flags.tsv");
+
         // 2. depth_summary.tsv
         ofstream f_sum(out_dir + "/depth_summary.tsv", ios::binary);
         f_sum << "depth_tier\ttotal_splits\tgold\tgreen_total\tyellow\tred_sh\tunsupported\tsh_ge_95\tsh_ge_95_red\tred_rate_among_sh95\tmean_ebc\ttbe_evaluated\ttbe_true_conflict\n";
@@ -702,6 +745,8 @@ static int cmd_diagnose(int argc, char **argv) {
                      st.tbe_evaluated, st.tbe_low_20);
             f_sum << buf;
         }
+
+        finish_output(f_sum, out_dir + "/depth_summary.tsv");
 
         // 3. rogue_taxa.tsv
         if (compute_tbe) {
@@ -719,6 +764,7 @@ static int cmd_diagnose(int argc, char **argv) {
                 f_rog << (k + 1) << '\t' << taxa.names[lid] << '\t'
                       << rogue_leaf_hits[lid] << '\t' << rogue_leaf_edges[lid] << '\n';
             }
+            finish_output(f_rog, out_dir + "/rogue_taxa.tsv");
         }
     }
 
@@ -728,13 +774,17 @@ static int cmd_diagnose(int argc, char **argv) {
     js << "{"
        << "\"n_leaves\":" << n
        << ",\"n_replicates\":" << r
+       << ",\"compute_tbe\":" << (compute_tbe ? "true" : "false")
+       << ",\"support_kind\":\"" << support_kind << "\""
        << ",\"n_target_splits\":" << ns
+       << defaultfloat << setprecision(17)
        << ",\"thresholds\":{\"mid_frac\":" << mid_frac
        << ",\"deep_frac\":" << deep_frac
        << ",\"sh_red\":" << sh_red
        << ",\"ebc_red\":" << ebc_red
        << ",\"ebc_green\":" << ebc_green
-       << ",\"sh_gold\":" << sh_gold << "}"
+       << ",\"sh_gold\":" << sh_gold << ",\"tbe_max_frac\":" << tbe_max_frac << "}"
+       << fixed << setprecision(4)
        << ",\"tiers\":{";
     for (int ti = 0; ti < 3; ++ti) {
         const auto &st = stats[ti];
@@ -759,8 +809,10 @@ static int cmd_diagnose(int argc, char **argv) {
     if (!out_dir.empty()) {
         ofstream fj(out_dir + "/diagnostics_summary.json", ios::binary);
         fj << out_json << "\n";
+        finish_output(fj, out_dir + "/diagnostics_summary.json");
     }
     printf("%s\n", out_json.c_str());
+    check_stdout();
     return 0;
 }
 
@@ -782,8 +834,8 @@ static vector<TaxBest> score_tree_taxonomy(const RootedTree &t, const vector<int
     int n = t.n_leaves;
     int nn = (int)t.children.size();
     vector<TaxBest> best(k);
-    // Flat dense matrix when k * nn <= 5e7 (~200 MB), else sparse per-taxon postorder?
-    // Even for k=200, nn=324,000 -> 64M ints = 256MB; use chunked taxon batches of 64 for <= 80 MB RAM at 500k leaves!
+    // The count matrix uses nn * min(k, 64) * sizeof(int) bytes per active batch.
+    // One million nodes and 64 taxa with 32-bit counts require about 244 MiB.
     const int BATCH = 64;
     for (int b0 = 0; b0 < k; b0 += BATCH) {
         int b1 = min(k, b0 + BATCH);
@@ -840,7 +892,7 @@ static vector<TaxBest> score_tree_taxonomy(const RootedTree &t, const vector<int
 
 static int cmd_taxonomy(int argc, char **argv) {
     string tree_path, tax_path, out_json_path, details_tsv;
-    vector<string> rep_paths;
+    vector<string> rep_paths, list_paths;
     string col_spec = "1"; // 0-based column index (1 = second column) or header name
     int min_size = 2;
     double shattered_cut = 0.80;
@@ -851,21 +903,28 @@ static int cmd_taxonomy(int argc, char **argv) {
         if (a == "--tree" && i + 1 < argc) tree_path = argv[++i];
         else if (a == "--tax" && i + 1 < argc) tax_path = argv[++i];
         else if (a == "--col" && i + 1 < argc) col_spec = argv[++i];
-        else if (a == "--min-size" && i + 1 < argc) min_size = stoi(argv[++i]);
-        else if (a == "--shattered-cut" && i + 1 < argc) shattered_cut = stod(argv[++i]);
+        else if (a == "--min-size" && i + 1 < argc) min_size = parse_int_arg(a, argv[++i]);
+        else if (a == "--shattered-cut" && i + 1 < argc) shattered_cut = parse_fraction_arg(a, argv[++i]);
         else if (a == "--details" && i + 1 < argc) details_tsv = argv[++i];
         else if ((a == "-o" || a == "--out") && i + 1 < argc) out_json_path = argv[++i];
-        else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = stoi(argv[++i]);
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = parse_int_arg(a, argv[++i]);
         else if (a == "--replicates") {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 string item = argv[++i];
-                if (!item.empty() && item[0] == '@') append_list_file(item.substr(1), rep_paths);
+                if (!item.empty() && item[0] == '@') {
+                    list_paths.push_back(item.substr(1));
+                    append_list_file(list_paths.back(), rep_paths);
+                }
                 else rep_paths.push_back(item);
             }
         } else {
             throw runtime_error("Unknown option for taxonomy: " + a);
         }
     }
+    list_paths.push_back(tree_path);
+    list_paths.push_back(tax_path);
+    list_paths.insert(list_paths.end(), rep_paths.begin(), rep_paths.end());
+    check_outputs(list_paths, {details_tsv, out_json_path});
     if (tree_path.empty() || tax_path.empty()) {
         throw runtime_error("taxonomy requires --tree <tree.nwk> and --tax <tax.tsv>");
     }
@@ -886,7 +945,7 @@ static int cmd_taxonomy(int argc, char **argv) {
     int col_idx = 1;
     bool col_is_int = true;
     for (char c : col_spec) if (c < '0' || c > '9') col_is_int = false;
-    if (col_is_int) col_idx = stoi(col_spec);
+    if (col_is_int) col_idx = parse_int_arg("--col", col_spec);
 
     unordered_map<string, string> raw_map;
     string line;
@@ -907,24 +966,26 @@ static int cmd_taxonomy(int argc, char **argv) {
         }
         if (first_line) {
             first_line = false;
+            string key = cols[0];
+            transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+            const bool header = key == "leaf_id" || key == "id" || key == "seq_id" || key == "taxon" ||
+                key == "taxon_id" || key == "tip" || key == "name" || key == "sequence";
             if (!col_is_int) {
-                int found = -1;
-                for (int ci = 0; ci < (int)cols.size(); ++ci) {
-                    if (cols[ci] == col_spec) { found = ci; break; }
-                }
-                if (found < 0) throw runtime_error("Column '" + col_spec + "' not found in " + tax_path);
-                col_idx = found;
-                continue;
-            } else if (!cols.empty() && taxa.id.find(cols[0]) == taxa.id.end()) {
-                // Likely header row if col 0 isn't a leaf ID
-                if (cols[0] == "leaf_id" || cols[0] == "id" || cols[0] == "seq_id" || cols[0] == "taxon") continue;
+                auto found = find(cols.begin() + 1, cols.end(), col_spec);
+                if (!header || found == cols.end())
+                    throw runtime_error("Column '" + col_spec + "' not found in " + tax_path);
+                col_idx = int(found - cols.begin());
             }
+            if (col_idx >= (int)cols.size())
+                throw runtime_error("Column " + col_spec + " out of range in " + tax_path);
+            if (header) continue;
         }
         if ((int)cols.size() > col_idx && !cols[0].empty() && !cols[col_idx].empty()) {
             raw_map[cols[0]] = cols[col_idx];
         }
     }
 
+    if (first_line) throw runtime_error("Empty taxonomy file: " + tax_path);
     map<string, int> tax_counts;
     for (int lid = 0; lid < n; ++lid) {
         auto it = raw_map.find(taxa.names[lid]);
@@ -1028,13 +1089,16 @@ static int cmd_taxonomy(int argc, char **argv) {
             int mono = best[ti].f1 >= 1.0 - 1e-12 ? 1 : 0;
             double ens_m = r > 0 ? 100.0 * rep_mono_cnt[ti] / r : -1.0;
             double ens_f1 = r > 0 ? 100.0 * rep_f1_sum[ti] / r : -1.0;
-            char buf[512];
-            snprintf(buf, sizeof(buf), "%s\t%d\t%.4f\t%.4f\t%.4f\t%d\t%.4f\t%d\t%d\t%d\t%.2f\t%.4f\t%s\n",
-                     active_taxa[ti].c_str(), tot, 100.0 * best[ti].f1, 100.0 * best[ti].prec,
-                     100.0 * best[ti].rec, mono, best[ti].support, core, split_off, inter,
-                     ens_m, ens_f1, top_interleaved[ti].c_str());
-            fout << buf;
+            ostringstream row;
+            row << fixed << setprecision(4) << active_taxa[ti] << '\t' << tot << '\t'
+                << 100.0 * best[ti].f1 << '\t' << 100.0 * best[ti].prec << '\t'
+                << 100.0 * best[ti].rec << '\t' << mono << '\t' << best[ti].support << '\t'
+                << core << '\t' << split_off << '\t' << inter << '\t'
+                << setprecision(2) << ens_m << '\t' << setprecision(4) << ens_f1 << '\t'
+                << top_interleaved[ti] << '\n';
+            fout << row.str();
         }
+        finish_output(fout, details_tsv);
     }
 
     int mono_cnt = 0, f1_99 = 0, shattered_cnt = 0;
@@ -1062,7 +1126,8 @@ static int cmd_taxonomy(int argc, char **argv) {
     js << fixed << setprecision(4);
     js << "{"
        << "\"n_leaves\":" << n
-       << ",\"n_taxa\":" << k
+       << ",\"shattered_cut\":" << defaultfloat << setprecision(17) << shattered_cut
+       << fixed << setprecision(4) << ",\"n_taxa\":" << k
        << ",\"monophyletic\":" << mono_cnt
        << ",\"monophyly_rate\":" << (k > 0 ? 100.0 * mono_cnt / k : 0.0)
        << ",\"f1_ge_99\":" << f1_99
@@ -1080,8 +1145,10 @@ static int cmd_taxonomy(int argc, char **argv) {
     if (!out_json_path.empty()) {
         ofstream fj(out_json_path, ios::binary);
         fj << out_json << "\n";
+        finish_output(fj, out_json_path);
     }
     printf("%s\n", out_json.c_str());
+    check_stdout();
     return 0;
 }
 
@@ -1096,12 +1163,16 @@ static int cmd_benchmark(int argc, char **argv) {
         string a = argv[i];
         if (a == "--tree" && i + 1 < argc) pred_path = argv[++i];
         else if (a == "--truth" && i + 1 < argc) truth_path = argv[++i];
-        else if (a == "--mid-frac" && i + 1 < argc) mid_frac = stod(argv[++i]);
-        else if (a == "--deep-frac" && i + 1 < argc) deep_frac = stod(argv[++i]);
-        else if (a == "--mid-cut" && i + 1 < argc) mid_cut = stoi(argv[++i]);
-        else if (a == "--deep-cut" && i + 1 < argc) deep_cut = stoi(argv[++i]);
+        else if (a == "--mid-frac" && i + 1 < argc) mid_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--deep-frac" && i + 1 < argc) deep_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--mid-cut" && i + 1 < argc) mid_cut = parse_int_arg(a, argv[++i]);
+        else if (a == "--deep-cut" && i + 1 < argc) deep_cut = parse_int_arg(a, argv[++i]);
         else throw runtime_error("Unknown option for benchmark: " + a);
     }
+    if ((mid_cut > 0) != (deep_cut > 0) || (mid_cut > 0 && mid_cut >= deep_cut))
+        throw runtime_error("Supply both --mid-cut and --deep-cut with mid < deep");
+    if (mid_frac >= deep_frac)
+        throw runtime_error("Require --mid-frac < --deep-frac");
     if (pred_path.empty() || truth_path.empty()) {
         throw runtime_error("benchmark requires --tree <pred.nwk> and --truth <truth.nwk>");
     }
@@ -1183,6 +1254,7 @@ static int cmd_benchmark(int argc, char **argv) {
        << ",\"deep\":" << (t_cnt[2] > 0 ? 100.0 * h_cnt[2] / t_cnt[2] : 0.0)
        << ",\"elapsed_s\":" << dt << "}";
     printf("%s\n", js.str().c_str());
+    check_stdout();
     return 0;
 }
 
@@ -1193,7 +1265,7 @@ static void write_rooted_tree(const string &out_path, const RootedTree &t, const
     ofstream out(out_path, ios::binary);
     if (!out) throw runtime_error("Failed to open output tree: " + out_path);
 
-    // Iterative writer using explicit stack (safe for 500k-deep caterpillar trees!)
+    // Use an explicit stack for deep trees.
     vector<pair<int, int>> st{{t.root, 0}};
     char numbuf[64];
     while (!st.empty()) {
@@ -1225,6 +1297,7 @@ static void write_rooted_tree(const string &out_path, const RootedTree &t, const
         }
     }
     out << ";\n";
+    finish_output(out, out_path);
 }
 
 static int cmd_transfer_support(int argc, char **argv) {
@@ -1236,6 +1309,7 @@ static int cmd_transfer_support(int argc, char **argv) {
         else if ((a == "-o" || a == "--out") && i + 1 < argc) out_path = argv[++i];
         else throw runtime_error("Unknown option for transfer-support: " + a);
     }
+    check_outputs({topo_path, sup_path}, {out_path});
     if (topo_path.empty() || sup_path.empty() || out_path.empty()) {
         throw runtime_error("transfer-support requires --topology <mllen.nwk> --support <ebc.nwk> --out <merged.nwk>");
     }
@@ -1272,6 +1346,7 @@ static int cmd_transfer_support(int argc, char **argv) {
     double dt = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
     printf("{\"n_leaves\":%d,\"internal_nodes\":%d,\"matched_supports\":%d,\"out_nwk\":\"%s\",\"elapsed_s\":%.6f}\n",
            n, total_internal, matched, json_escape(out_path).c_str(), dt);
+    check_stdout();
     return 0;
 }
 
@@ -1284,9 +1359,10 @@ static int cmd_trim(int argc, char **argv) {
         string a = argv[i];
         if ((a == "-i" || a == "--in") && i + 1 < argc) in_path = argv[++i];
         else if ((a == "-o" || a == "--out") && i + 1 < argc) out_path = argv[++i];
-        else if (a == "--max-gap" && i + 1 < argc) max_gap = stod(argv[++i]);
+        else if (a == "--max-gap" && i + 1 < argc) max_gap = parse_fraction_arg(a, argv[++i]);
         else throw runtime_error("Unknown option for trim: " + a);
     }
+    check_outputs({in_path}, {out_path});
     if (in_path.empty() || out_path.empty()) {
         throw runtime_error("trim requires --in <in.afa> --out <out.afa> [--max-gap 0.90]");
     }
@@ -1331,6 +1407,7 @@ static int cmd_trim(int argc, char **argv) {
         }
     }
     if (n_seqs > 0) finish_seq_p1();
+    if (f1.bad()) throw runtime_error("Cannot read " + in_path);
     f1.close();
 
     if (n_seqs == 0 || ncols == 0) {
@@ -1349,6 +1426,7 @@ static int cmd_trim(int argc, char **argv) {
 
     // Pass 2: stream filtered columns directly to output
     ifstream f2(in_path, ios::binary);
+    if (!f2) throw runtime_error("Cannot reopen " + in_path);
     ofstream fout(out_path, ios::binary);
     if (!fout) throw runtime_error("Failed to open trimmed output MSA: " + out_path);
     string seq_buf;
@@ -1380,20 +1458,23 @@ static int cmd_trim(int argc, char **argv) {
         seq_buf.push_back('\n');
         fout.write(seq_buf.data(), (streamsize)seq_buf.size());
     }
-    fout.close();
+    if (f2.bad()) throw runtime_error("Cannot read " + in_path);
+    finish_output(fout, out_path);
 
     double dt = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
     printf("{\"n_sequences\":%zu,\"raw_cols\":%zu,\"kept_cols\":%zu,\"retention_pct\":%.2f,\"max_gap\":%.4f,\"elapsed_s\":%.6f}\n",
            n_seqs, ncols, kept_cols, 100.0 * (double)kept_cols / (double)ncols, max_gap, dt);
+    check_stdout();
     return 0;
 }
 
 static void print_help(const char *prog) {
     fprintf(stderr,
-            "superphylo-diag v0.2.0 - High-performance C++17 phylogenetic diagnostic & utility kernel\n"
+            "superphylo-diag v1.0.0 - C++17 phylogenetic diagnostic & utility kernel\n"
             "Usage: %s <subcommand> [options]\n\n"
             "Subcommands:\n"
             "  diagnose          Depth-stratified EBC vs SH traffic-light & Perturbation-TBE rogue diagnostics\n"
+            "                    --support-kind sh|ebc|bootstrap|unknown (default sh)\n"
             "  taxonomy          Exact unrooted clade F1, ensemble monophyly & shattered-clade anatomy\n"
             "  benchmark         Reference-tree RF/Precision/Recall/F1 stratified by relative or absolute depth\n"
             "  transfer-support  Transfer split supports (EBC) onto a branch-length-refitted tree\n"
@@ -1410,11 +1491,29 @@ int main(int argc, char **argv) {
     }
     string cmd = argv[1];
     try {
+        if (argc >= 3 && (string(argv[2]) == "-h" || string(argv[2]) == "--help")) {
+            const map<string, string> usage = {
+                {"diagnose", "--tree TREE --replicates TREE... [--out-dir DIR] [--support-kind sh|ebc|bootstrap|unknown]\n"
+                             "  [--mid-frac F] [--deep-frac F] [--sh-red F] [--ebc-red F] [--ebc-green F] [--sh-gold F]\n"
+                             "  [--no-tbe] [--tbe-max-frac F] [--tbe-max-edges N] [--threads N]"},
+                {"taxonomy", "--tree TREE --tax TSV [--col NAME|INDEX] [--details TSV] [--out JSON]\n"
+                             "  [--min-size N] [--shattered-cut F] [--replicates TREE...] [--threads N]\n"
+                             "  Columns are 0-based. Column 0 holds leaf IDs. The first rank is column 1."},
+                {"benchmark", "--tree TREE --truth TREE [--mid-frac F --deep-frac F | --mid-cut N --deep-cut N]"},
+                {"transfer-support", "--topology TREE --support TREE --out TREE"},
+                {"trim", "--in MSA --out MSA [--max-gap F]"}
+            };
+            auto it = usage.find(cmd);
+            if (it != usage.end()) {
+                printf("Usage: %s %s %s\n", argv[0], cmd.c_str(), it->second.c_str());
+                return 0;
+            }
+        }
         if (cmd == "-h" || cmd == "--help") {
             print_help(argv[0]);
             return 0;
         } else if (cmd == "-v" || cmd == "--version") {
-            printf("superphylo-diag 0.2.0\n");
+            printf("superphylo-diag 1.0.0\n");
             return 0;
         } else if (cmd == "diagnose") {
             return cmd_diagnose(argc - 2, argv + 2);
