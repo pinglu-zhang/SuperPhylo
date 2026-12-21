@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Subprocess execution, progress logging, compressed I/O, /dev/shm staging, and atomic checkpoints."""
 
 from __future__ import annotations
@@ -35,6 +36,11 @@ def log_progress(message: str, *, quiet: bool = False) -> None:
     if not quiet:
         sys.stderr.write(f"[SuperPhylo] {message}\n")
         sys.stderr.flush()
+
+
+def log_warning(message: str, *, quiet: bool = False) -> None:
+    if not quiet:
+        print(f"superphylo: warning: {message}", file=sys.stderr, flush=True)
 
 
 def sha256_file(path: Path) -> str:
@@ -306,4 +312,4 @@ def stage_uncompressed_file(
                 try:
                     shutil.rmtree(tmp_dir)
                 except OSError as exc:
-                    log_progress(f"Warning: could not remove staging directory {tmp_dir}: {exc}")
+                    log_warning(f"could not remove staging directory {tmp_dir}: {exc}")

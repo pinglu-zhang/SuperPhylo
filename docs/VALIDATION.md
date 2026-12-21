@@ -30,6 +30,16 @@ a1025858e3767a5f3222ed37302e9cdd1a6cacd45363315c1afc3a76db6325d5  real_rvmt_proj
 e0f6422297d192029c291821017bff128e6e85646d817da17a93bc46912230fe  real_lucaprot_03b_proj20_report.txt
 ```
 
+## Compatibility and limitations
+
+| Component | Release baseline | Scope |
+| --- | --- | --- |
+| `superphylo` | 1.0.0 on Python 3.9+ | Uses the standard library at runtime |
+| `supermre` and `superphylo-diag` | 1.0.0, C++17 and OpenMP | Version checks require the Python package version. Native TBE requires `superphylo-diag`. |
+| SuperMUSCLE and SuperFastTree | 1.0.0 | A FASTA run needs both programs with the requested backend. Supplied MSAs bypass SuperMUSCLE. |
+
+The calibration and timing archives are separate from user results. A diagnostic label describes a threshold on the supplied trees. Only an explicit reference comparison (`--truth`) reports accuracy against a reference.
+
 ## Checking a build
 
 Run `bash tests/verify_release.sh cpu` with the [sibling checkouts](INSTALLATION.md#install-all-three-repositories). The script prints its temporary output directory. Keep `check.json`, `demo/work/run_config.json`, the engine logs, `supermre_stats.json` and the summary with the compiler version and host configuration. The optional `gpu` mode checks SuperMUSCLE offload and runs CUDA CTest targets. The tree determinism checks in `SuperFastTree/tests/determinism.py` require an AVX512-capable build and host.

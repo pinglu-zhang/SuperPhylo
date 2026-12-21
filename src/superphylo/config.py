@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Configuration models and external tool discovery for SuperPhylo."""
 
 from __future__ import annotations
@@ -73,6 +74,16 @@ class ToolPaths:
     zstd: Optional[Path] = None
     errors: Dict[str, str] = field(default_factory=dict)
     _probes: Dict = field(default_factory=dict, init=False, repr=False)
+
+    def inspect_paths(self) -> Dict:
+        """Check discovery and file permissions without starting any programs."""
+        probes = {}
+        for name, path in self.as_dict().items():
+            executable = bool(path and Path(path).is_file() and os.access(path, os.X_OK))
+            probes[name] = {"path": path, "executable": executable, "version": None, "gpu": None}
+            if not executable:
+                probes[name]["error"] = self.errors.get(name, f"{name} is missing or not executable")
+        return probes
 
     def probe(self, name: str) -> Dict:
         """Check the actual executable. CPU builds can mention CUDA in their help."""
@@ -162,6 +173,7 @@ class ToolPaths:
                 ["supermuscle", "muscle"],
                 [REPO_ROOT.parent / "muscle" / "bin" / name for name in ("supermuscle", "muscle")],
             ),
+            # Prefer the public command. Older checkouts may still use a mixed-case path.
             superfasttree=find_one(
                 "SUPERPHYLO_SUPERFASTTREE",
                 ["superfasttree", "superFastTree"],
@@ -257,14 +269,20 @@ class RunConfig:
 
     @property
     def effective_device(self) -> str:
+        return self.resolve_device()
+
+    def resolve_device(self, *, probe: bool = True) -> str:
+        """Resolve explicit choices, deferring AUTO when a build has not been probed."""
         if self.tree_ext.upper() == "CUDA":
             return "gpu"
         if self.tree_ext.upper() != "AUTO":
             return "cpu"
         # AUTO delegates selection to the tree executable. SuperMUSCLE defaults to CPU.
-        if self.until in {"qc", "align", "trim"} or not self.tools.probe(self.tree_engine)["gpu"]:
+        if self.until in {"qc", "align", "trim"}:
             return "cpu"
-        return "auto"
+        if not probe:
+            return "auto" if self.tree_engine == "superfasttree" and self.tools.superfasttree else "cpu"
+        return "auto" if self.tools.probe(self.tree_engine)["gpu"] else "cpu"
 
     def effective_workers(self, count: int) -> int:
         return min(count, len(parse_gpu_ids(self.gpus)) or self.workers)

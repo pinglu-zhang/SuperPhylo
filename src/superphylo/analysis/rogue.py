@@ -1,4 +1,5 @@
-"""Rogue-taxon & split-stability diagnostics across replicate ensembles (Milestone 3)."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Summarize split frequencies across replicate trees."""
 
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SuperMRE consensus construction, EBC-preserving ML branch-length refitting, and ID restoration."""
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from typing import Dict, List, Optional
 
 from .analysis.topology import build_leaf_hash_map, inspect_tree, normalized_rf, parse_newick_full
 from .config import ToolPaths
-from .runner import log_progress, parse_native_json, run_command, stage_uncompressed_file, write_json_atomic
+from .runner import log_warning, parse_native_json, run_command, stage_uncompressed_file, write_json_atomic
 from .tree import build_model_flags
 
 _NEWICK_META = set(" \t\r\n(),:;[]'\"")
@@ -166,7 +167,7 @@ def transfer_supports(
     *,
     diag_bin: Optional[Path] = None,
 ) -> Dict:
-    """Transfer exact split supports (e.g. SuperMRE EBC) onto a branch-length-refitted tree."""
+    """Transfer support labels for matching splits after branch-length refitting."""
     if out_nwk.resolve() in {topology_nwk.resolve(), support_nwk.resolve()}:
         raise ValueError(f"Support destination conflicts with input {out_nwk}")
     binary = diag_bin or ToolPaths.discover().superphylo_diag
@@ -231,7 +232,7 @@ def refit_branch_lengths(
         raise ValueError(f"Refit destination conflicts with input {out_nwk}")
     topology = inspect_tree(consensus_nwk)
     if not topology["is_strictly_binary"]:
-        log_progress("Warning: " + MULTIFURCATION_REASON, quiet=quiet)
+        log_warning(MULTIFURCATION_REASON, quiet=quiet)
         return {"status": "skipped", "reason": MULTIFURCATION_REASON}
     raw_mllen = out_nwk.with_suffix(".raw_mllen.nwk")
     raw_mllen.unlink(missing_ok=True)
@@ -263,6 +264,7 @@ def refit_branch_lengths(
 
     _verify_refit(consensus_nwk, raw_mllen, topology["n_leaves"])
     candidate = out_nwk.with_suffix(".candidate.nwk")
+    # Restore EBC labels on matching splits after branch-length refitting.
     xfer = transfer_supports(raw_mllen, consensus_nwk, candidate, diag_bin=diag_bin)
     matched, internal = xfer.get("matched_supports"), xfer.get("internal_nodes")
     if matched != internal or not isinstance(internal, int) or internal < topology["n_internal_splits"]:

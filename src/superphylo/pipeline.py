@@ -1,9 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run SuperPhylo from unaligned FASTA or an ordered collection of alignments."""
 
 from __future__ import annotations
 
 import csv
-import math
 import shutil
 import tempfile
 from dataclasses import asdict
@@ -20,9 +20,12 @@ from .msa import msa_spec, run_msa_ensemble
 from .qc import run_input_qc
 from .runner import (engine_record, file_record, load_checkpoint, log_progress, read_json,
                      recorded_input, save_checkpoint, stage_input, stage_spec, write_json_atomic)
-from .tree import (MSA_EXTENSIONS, build_model_flags, detect_msa_alphabet, run_tree_ensemble,
+from .tree import (MSA_EXTENSIONS, build_model_flags, detect_msa_alphabet, msa_stem, run_tree_ensemble,
                    tree_spec, validate_stems)
 from .trim import run_msa_trimming, trim_spec
+
+
+RUN_STAGES = ("qc", "align", "trim", "tree", "supermre", "analyze")
 
 
 def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
@@ -46,14 +49,10 @@ def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
     return files
 
 
-def _prepare_run(cfg, inputs, reps):
-    work = cfg.output_dir / "work"
-    path = work / "run_config.json"
-    workers = cfg.effective_workers(len(inputs) if cfg.msa_inputs else len(reps))
-    device = cfg.effective_device
-    log_progress(f"Device requested={cfg.requested_device} effective={device}, "
-                 f"{workers} workers × {cfg.threads} threads = {workers * cfg.threads}",
-                 quiet=cfg.quiet)
+def _run_settings(cfg, inputs, reps, *, dry_run):
+    count = len(inputs) if cfg.msa_inputs else len(reps)
+    workers = cfg.effective_workers(count)
+    device = cfg.resolve_device(probe=not dry_run)
     config = {
         "requested_device": cfg.requested_device,
         "effective_device": device,
@@ -61,11 +60,9 @@ def _prepare_run(cfg, inputs, reps):
         "worker_threads_total": workers * cfg.threads,
         "input_fasta": str(cfg.input_fasta.resolve()) if cfg.input_fasta else None,
         "msa_inputs": [str(p) for p in inputs] if cfg.msa_inputs else None,
-        "input_files": [file_record(p) for p in inputs],
-        "taxonomy": file_record(cfg.taxonomy_path) if cfg.taxonomy_path else None,
         "output_dir": str(cfg.output_dir.resolve()),
         "replicates": [asdict(r) for r in reps],
-        "n_replicates": len(inputs) if cfg.msa_inputs else len(reps),
+        "n_replicates": count,
         "tools": cfg.tools.as_dict(),
     }
     for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup", "tree_engine",
@@ -73,20 +70,45 @@ def _prepare_run(cfg, inputs, reps):
                 "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
                 "refit_branch_lengths", "keep_work", "force"):
         config[key] = getattr(cfg, key)
+    return config
+
+
+def _execution_plan(cfg, inputs, config):
+    """Describe scheduled stages before checkpoint reuse or data-dependent decisions."""
+    first = RUN_STAGES.index("trim") if cfg.msa_inputs else 0
+    stages = list(RUN_STAGES[first:RUN_STAGES.index(cfg.until) + 1])
+    if cfg.msa_inputs:
+        config["replicates"] = [{"name": msa_stem(p), "msa": str(p)} for p in inputs]
+        if cfg.max_gap_fraction == 1:
+            stages.remove("trim")
+    return {
+        **config,
+        "dry_run": True,
+        "stages": stages,
+        "filter_columns": "trim" in stages and cfg.max_gap_fraction < 1,
+        "refit_if_binary": "supermre" in stages and cfg.refit_branch_lengths,
+        "taxonomy_path": str(cfg.taxonomy_path.resolve()) if cfg.taxonomy_path else None,
+        "probes": cfg.tools.inspect_paths(),
+    }
+
+
+def _prepare_run(cfg, inputs, config, archive_paths):
+    work = cfg.output_dir / "work"
+    path = work / "run_config.json"
+    log_progress(f"Device requested={cfg.requested_device} effective={config['effective_device']}, "
+                 f"{config['effective_workers']} workers × {cfg.threads} threads = {config['worker_threads_total']}",
+                 quiet=cfg.quiet)
+    config["input_files"] = [file_record(p) for p in inputs]
+    config["taxonomy"] = file_record(cfg.taxonomy_path) if cfg.taxonomy_path else None
     previous = read_json(path)
     changed = [k for k, v in config.items() if previous.get(k) != v]
     if previous and changed:
         log_progress("Run configuration changed. Rechecking dependent stages for " + ", ".join(changed),
                      quiet=cfg.quiet)
-    if cfg.force:
-        # Retain a recoverable copy of prior analysis products outside the active output paths.
-        old = [cfg.output_dir / name for name in ("diagnostics", "itol", "taxonomy", "report.md", "summary.json")]
-        protected = inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else [])
-        for dest in old:
-            if any(p.resolve() == dest.resolve() or dest.resolve() in p.resolve().parents for p in protected):
-                raise ValueError(f"Cannot clear {dest} because it contains a run input")
+    if archive_paths:
+        # Keep a recoverable copy of prior analysis products.
         archive = None
-        for dest in old:
+        for dest in archive_paths:
             if dest.exists() or dest.is_symlink():
                 if archive is None:
                     archive = Path(tempfile.mkdtemp(prefix="previous_analysis_", dir=work))
@@ -262,8 +284,8 @@ def _analyze(cfg, tree_files, working_final, mapping, summary):
     summary["report_md"] = str(report)
 
 
-def run_pipeline(cfg: RunConfig) -> Dict:
-    """Execute the workflow and validate each reusable stage against the current inputs."""
+def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
+    """Validate the run, then return its plan or execute the workflow."""
     if cfg.tools.errors:
         raise ValueError(", ".join(cfg.tools.errors.values()))
     if cfg.tree_engine not in {"superfasttree", "veryfasttree"}:
@@ -280,16 +302,40 @@ def run_pipeline(cfg: RunConfig) -> Dict:
             raise ValueError("Provide input FASTA and a positive replicate count")
         inputs = [cfg.input_fasta]
         reps = stratified_replicates(cfg.replicates)
-    if not math.isfinite(cfg.max_gap_fraction) or cfg.max_gap_fraction < 0:
-        raise ValueError("--max-gap must be finite and nonnegative")
+    if not 0 <= cfg.max_gap_fraction <= 1:
+        raise ValueError("--max-gap must be in [0, 1]")
+    if cfg.until not in RUN_STAGES:
+        raise ValueError(f"Unknown stopping stage: {cfg.until}")
+    if cfg.until in ("tree", "supermre", "analyze"):
+        if cfg.alphabet != "auto":
+            build_model_flags(cfg.tree_model, cfg.alphabet)
+        if cfg.tree_engine == "veryfasttree" and cfg.tree_ext.upper() == "CUDA":
+            raise ValueError("GPU tree inference requires --engine superfasttree")
     out = cfg.output_dir
-    for src in inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else []):
-        if src.resolve() in {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "report.md", "work/run_config.json")}:
-            raise ValueError(f"Pipeline output would overwrite input {src}")
     work = out / "work"
+    for directory in (out, work):
+        if directory.exists() and not directory.is_dir():
+            raise ValueError(f"Expected an output directory: {directory}")
+    archive_paths = []
+    if cfg.force:
+        archive_paths = [out / name for name in ("diagnostics", "itol", "taxonomy", "report.md", "summary.json")]
+    targets = {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "report.md", "work/run_config.json")}
+    for src in inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else []):
+        if not src.is_file() or not src.stat().st_size:
+            raise ValueError(f"Missing or empty file: {src}")
+        resolved = src.resolve()
+        if resolved in targets:
+            raise ValueError(f"Pipeline output would overwrite input {src}")
+        for dest in archive_paths:
+            if resolved == dest.resolve() or dest.resolve() in resolved.parents:
+                raise ValueError(f"Cannot clear {dest} because it contains a run input")
+    config = _run_settings(cfg, inputs, reps, dry_run=dry_run)
+    if dry_run:
+        return _execution_plan(cfg, inputs, config)
+
     work.mkdir(parents=True, exist_ok=True)
-    _prepare_run(cfg, inputs, reps)
-    summary = {"n_replicates": len(inputs) if cfg.msa_inputs else len(reps)}
+    _prepare_run(cfg, inputs, config, archive_paths)
+    summary = {"n_replicates": config["n_replicates"]}
     mapping = {}
     cached_trees = {}
 
@@ -364,6 +410,7 @@ def run_pipeline(cfg: RunConfig) -> Dict:
     else:
         shutil.copyfile(working_final, final)
     summary["output_tree"] = str(final)
+    summary["support_kind"] = "ebc"
     summary["topology"] = inspect_tree(final)
     leaves = summary["topology"]["n_leaves"]
     summary["output_tree_leaves"] = leaves
@@ -383,6 +430,7 @@ def run_pipeline(cfg: RunConfig) -> Dict:
         sources.append(file_record(cfg.taxonomy_path))
     engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
     spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
+                      report_schema=2,
                       refit=summary.get("refit", {}).get("status"), leaf_set=summary["leaf_set"])
     done = work / "analyze.done.json"
     summary_path = out / "summary.json"

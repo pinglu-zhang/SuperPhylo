@@ -1,12 +1,8 @@
 # CLI Reference
 
-SuperPhylo exposes three command-line executables:
-
-1. `superphylo` — Unified Python CLI (`run`, `analyze`, `check`)
-2. `bin/supermre` — Standalone native C++17 SuperMRE (`Proj20`) consensus engine
-3. `bin/superphylo-diag` — Standalone native C++17 diagnostic, taxonomy, benchmark, support-transfer, and streaming MSA trimming kernel
-
-All three binaries support `--version` and report **`1.0.0`**.
+SuperPhylo provides the Python CLI `superphylo` (`run`, `analyze` and `check`)
+and two native commands, `supermre` and `superphylo-diag`. All three accept
+`--help` and `--version` on stdout. The release version is `1.0.0`.
 
 ---
 
@@ -33,6 +29,7 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `-i`, `--input <file>` | *(mutually exclusive with `--msa`)* | Input FASTA file (`.fa`, `.fasta`, `.gz`, `.zst`) |
 | `--msa <path...>` | *(mutually exclusive with `-i`)* | One replicate per alignment. Skips QC and alignment, applies trimming unless `--max-gap 1.0`. Omit `-k`. The earliest stop is `--until trim`. |
 | `-o`, `--output <dir>` | *(required)* | Output directory (resumes checkpoints by default) |
+| `--dry-run` | off | Validate options and input paths, print the execution plan to stdout and exit without writing files or launching programs |
 | `--preset <name>` | `balanced` | `fast` (`K=9`), `balanced` (`K=25`), `accurate` (`K=25` + `--refit`) |
 | `-k`, `--replicates N` | preset | Positive FASTA replicate count |
 | `--msa-mode` | `super5` | `super5` or `align`. Only Super5 accepts explicit alphabet flags |
@@ -48,8 +45,8 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `-t`, `--threads <int>` | `min(16, nproc)` | CPU threads per worker |
 | `--workers N` | `1` | Positive worker count when no GPU list is given. Threads per worker must also be positive |
 | `--no-shm` | off | Disable `/dev/shm` staging for compressed MSAs |
-| `--engine <name>` | `superfasttree` | ML tree engine: `superfasttree` or `veryfasttree` |
-| `--max-gap <float>` | `0.90` | Max column gap fraction retained (`1.0` disables trimming) |
+| `--engine <name>` | `superfasttree` | Use `superfasttree` for CPU or GPU inference, or `veryfasttree` for CPU inference |
+| `--max-gap <float>` | `0.90` | Maximum gap fraction in [0, 1] (`1.0` disables trimming) |
 | `--strict-binary` | off | Disable `Proj20` unsupported split collapse (output strictly binary tree) |
 | `--collapse-proj <float>` | `0.20` | `SuperMRE` projection support cutoff for collapse (`[0, 1]`) |
 | `--collapse-exact <int>` | `1` | Max exact replicate count eligible for `SuperMRE` collapse |
@@ -59,9 +56,26 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 
 Refit logs are saved in `work/logs/refit.log`. Changed leaf sets, nonzero normalized RF distance or incomplete EBC transfer fail the run. A skipped refit emits a warning and records the reason in `summary.json` and `report.md`.
 
+#### Execution plan
+
+A successful `run --dry-run` returns 0 and one JSON object. `-o` is required to check path conflicts.
+Missing or empty inputs and invalid options use the normal error path.
+
+| Fields | Meaning |
+| --- | --- |
+| `dry_run`, `output_dir`, `input_fasta`, `msa_inputs`, `taxonomy_path` | Preview flag and absolute paths. Unused input forms are `null`. |
+| `replicates`, `n_replicates` | Ordered list and length. FASTA entries have `name`, `perm` and `perturb`. Supplied alignments have `name` and `msa`. |
+| `until`, `stages`, `refit_if_binary` | Stages through the requested stop, before checkpoint reuse. Supplied MSAs skip QC and alignment. Refit is conditional on a binary consensus. |
+| `filter_columns` | Whether the plan includes column filtering. At `--max-gap 1`, FASTA runs still copy and checkpoint the alignments in the trim stage. Supplied MSAs bypass this stage. |
+| `requested_device`, `effective_device` | Explicit CPU/GPU selection, or `auto` when SuperFastTree dispatch depends on its build and hardware. Automatic alignment uses CPU. |
+| `effective_workers`, `threads`, `worker_threads_total` | Concurrent alignment or tree workers, threads per worker and their product. A GPU list sets the worker limit. The replicate count caps it. |
+| `tools`, `probes` | Discovered paths and file permission checks (`executable`). `version` and `gpu` remain `null`. Use `check` for live probes. |
+
+The plan does not read sequence contents or evaluate existing checkpoints. A missing program is visible in `probes`. An invalid explicit `SUPERPHYLO_*` path is an error.
+
 ### `superphylo analyze`
 
-Runs downstream diagnostics, taxonomy anatomy, reference benchmarking, convergence curves, iTOL export, and Markdown reporting on any existing tree.
+Analyze a Newick tree, optionally with replicate trees, a reference or a taxonomy table. The JSON field `support_kind` records the selected label type even without replicates.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |

@@ -1,4 +1,5 @@
-"""Structured TSV/JSON exports and Markdown diagnostic report generator."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Write analysis results to TSV, JSON, and Markdown."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from typing import Dict, Iterable, List, Optional
 
 
 def write_tsv(path: Path, rows: Iterable[Dict], fieldnames: List[str]) -> None:
-    """Write a clean tab-separated table with explicit column order."""
+    """Write a tab-separated table with explicit column order."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter="\t")
@@ -30,14 +31,14 @@ def _read_tsv_rows(path: Path, limit: Optional[int] = None) -> List[Dict[str, st
     return rows
 
 
-def _tbe_verdict(pert_tbe_tol: float) -> str:
+def _tbe_band(pert_tbe_tol: float) -> str:
     if pert_tbe_tol < 0.0:
         return "n/a"
     if pert_tbe_tol <= 0.20 + 1e-9:
-        return "True Deep Conflict"
+        return "Low (≤20%)"
     if pert_tbe_tol >= 0.80 - 1e-9:
-        return "Rogue-Leaf Jitter"
-    return "Partial / Mixed"
+        return "High (≥80%)"
+    return "Intermediate"
 
 
 def _pct(value: float) -> str:
@@ -68,7 +69,7 @@ def _render_diag_table(title: str, diag: Dict) -> List[str]:
         lines.append("These labels supply no independent SH-like support. Gold and Red-SH are unavailable.")
     lines.extend([
         "",
-        "| Depth tier | Total | Gold | Green (incl. Gold) | Yellow | Red-SH | Red among high SH | Mean EBC | TBE evaluated / true conflict |",
+        "| Depth tier | Total | Gold | Green (incl. Gold) | Yellow | Red-SH | Red among high SH | Mean EBC | TBE evaluated / tolerance frequency ≤20% |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     labels = {"shallow": f"Shallow (<{mid})", "mid": f"Mid ({mid}–<{deep})", "deep": f"Deep (≥{deep})"}
@@ -93,7 +94,7 @@ def generate_markdown_report(
     diag_dir: Optional[Path] = None,
     single_diag_dir: Optional[Path] = None,
 ) -> Path:
-    """Render a comprehensive, self-contained `report.md` from SuperPhylo analysis results."""
+    """Render the Markdown analysis report."""
     lines: List[str] = ["# SuperPhylo Diagnostic Report", ""]
 
     # 1. Overview
@@ -110,7 +111,9 @@ def generate_markdown_report(
         if summary["leaf_set"] == "representatives":
             lines.append("Only representatives appear in the tree. See `work/qc/dedup_map.tsv` for membership.")
     if "output_tree" in summary:
-        lines.append(f"- **Output Tree**: `{summary['output_tree']}`")
+        lines.append(f"- Tree file `{summary['output_tree']}`")
+    if "support_kind" in summary:
+        lines.append(f"- Target tree support type `{summary['support_kind']}`")
     if "topology" in summary:
         tp = summary["topology"]
         lines.append(
@@ -145,7 +148,12 @@ def generate_markdown_report(
             title = "SuperMRE Consensus Tree" if diag_single else "Target Tree"
             lines.extend(_render_diag_table(title, diag_cons))
 
-        # Top Red Flags from single tree (most informative) or target tree
+        lines.extend([
+            "EBC measures exact split recurrence in these replicates. Transfer frequencies count "
+            "matches within the specified tolerance. Neither is a probability of biological correctness.",
+            "",
+        ])
+        # Prefer the single tree for flags that require independent SH-like support.
         rf_dir = single_diag_dir if (single_diag_dir and (single_diag_dir / "red_flags.tsv").is_file()) else diag_dir
         flag_diag = diag_single if rf_dir == single_diag_dir and diag_single else diag_cons
         if rf_dir is not None and flag_diag:
@@ -159,7 +167,7 @@ def generate_markdown_report(
                 tol = _pct(thresholds.get("tbe_max_frac", 0.05))
                 lines.append(f"### Top Mid/Deep Red-Flag Splits (SH ≥ {sh} and EBC < {ebc})")
                 lines.append("")
-                lines.append(f"| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Pert-TBE (≤{tol} rogue) | Verdict |")
+                lines.append(f"| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Within {tol} transfer tolerance | Frequency band |")
                 lines.append("| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
                 for r in mid_deep_red[:20]:
                     ptol = float(r.get("pert_tbe_tol", "-1"))
@@ -169,7 +177,7 @@ def generate_markdown_report(
                     lines.append(
                         f"| {r['edge_id']} | {r['depth_tier']} | {int(r['clade_size']):,} | "
                         f"{float(r['rel_depth'])*100:.2f}% | {float(r['sh_support']):.3f} | "
-                        f"{float(r['ebc'])*100:.1f}% | {ptbe_s} | {ptol_s} | {_tbe_verdict(ptol)} |"
+                        f"{float(r['ebc'])*100:.1f}% | {ptbe_s} | {ptol_s} | {_tbe_band(ptol)} |"
                     )
                 lines.append("")
 
@@ -198,7 +206,7 @@ def generate_markdown_report(
             lines.append(
                 f"| `{rname}` | {rinfo.get('n_taxa', 0):,} | {rinfo.get('monophyletic', 0):,} | "
                 f"{rinfo.get('monophyly_rate', 0.0):.2f}% | {rinfo.get('f1_ge_99', 0):,} | "
-                f"**{rinfo.get('mean_f1', 0.0):.2f}%** | {rinfo.get('median_f1', 0.0):.2f}% |"
+                f"{rinfo.get('mean_f1', 0.0):.2f}% | {rinfo.get('median_f1', 0.0):.2f}% |"
             )
         lines.append("")
 
@@ -255,7 +263,7 @@ def generate_markdown_report(
                 t = tiers.get(k, {})
                 lines.append(
                     f"| {k} | {t.get('truth', 0):,} | {t.get('pred', 0):,} | {t.get('shared', 0):,} | "
-                    f"{t.get('recall', 0.0):.2f}% | {t.get('precision', 0.0):.2f}% | **{t.get('f1', 0.0):.2f}%** |"
+                    f"{t.get('recall', 0.0):.2f}% | {t.get('precision', 0.0):.2f}% | {t.get('f1', 0.0):.2f}% |"
                 )
             lines.append("")
 
@@ -275,7 +283,7 @@ def generate_markdown_report(
     if itol:
         lines.append("## 6. iTOL Visualization Annotations")
         lines.append("")
-        lines.append("Drag and drop your Newick tree and the files below directly into [iTOL](https://itol.embl.de/):")
+        lines.append("Load the following annotation files with the corresponding tree in [iTOL](https://itol.embl.de/).")
         for k, v in itol.items():
             lines.append(f"- **{k}**: `{v}`")
         lines.append("")

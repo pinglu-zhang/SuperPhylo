@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SuperPhylo unit tests and native integration checks."""
 
 from __future__ import annotations
@@ -36,6 +37,19 @@ from superphylo.trim import run_msa_trimming, trim_alignment_gap
 
 
 class SuperPhyloTestSuite(unittest.TestCase):
+    def test_public_help_and_version(self):
+        for flag in ("--help", "--version"):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.assertRaises(SystemExit) as exited, redirect_stdout(stdout), redirect_stderr(stderr):
+                cli_main([flag])
+            self.assertEqual(exited.exception.code, 0)
+            self.assertFalse(stderr.getvalue())
+            if flag == "--version":
+                self.assertEqual(stdout.getvalue().splitlines(), [f"superphylo {__version__}"])
+            else:
+                for command in ("run", "analyze", "check", "--version"):
+                    self.assertIn(command, stdout.getvalue())
+
     def test_default_p25_matches_config(self):
         data = json.loads((REPO_ROOT / "workflows/default_p25.json").read_text())
         cfg = RunConfig(output_dir=Path("out"), tools=ToolPaths())
@@ -56,6 +70,105 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 self.assertIn(f"double tbe_max_frac = {value};", (REPO_ROOT / "cpp/superphylo_diag.cpp").read_text())
             else:
                 self.assertEqual(defaults[key].default, value)
+
+    def _dry_run(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("subprocess.Popen") as start, redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli_main(["run", "--dry-run", *map(str, args)])
+        start.assert_not_called()
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertFalse(stderr.getvalue())
+        plan = json.loads(stdout.getvalue())
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(plan["n_replicates"], len(plan["replicates"]))
+        self.assertEqual(plan["tools"].keys(), plan["probes"].keys())
+        for name, path in plan["tools"].items():
+            self.assertEqual(plan["probes"][name]["path"], path)
+            self.assertIsNone(plan["probes"][name]["gpu"])
+            self.assertIsNone(plan["probes"][name]["version"])
+        return plan
+
+    def test_fasta_dry_run_and_workflow_defaults(self):
+        data = json.loads((REPO_ROOT / "workflows/default_p25.json").read_text())
+        fasta = REPO_ROOT / "examples/toy_20seq/seqs.fa"
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "unused"
+            plan = self._dry_run("-i", fasta, "-o", dest, "--workers", 3, "-t", 2)
+            self.assertEqual(plan["input_fasta"], str(fasta.resolve()))
+            self.assertEqual(plan["output_dir"], str(dest.resolve()))
+            self.assertEqual(plan["stages"], ["qc", "align", "trim", "tree", "supermre", "analyze"])
+            for key in ("msa_mode", "alphabet", "replicates"):
+                self.assertEqual(plan[key], data[key])
+            for group in ("qc", "trim", "consensus"):
+                self.assertEqual({k: plan[k] for k in data[group]}, data[group])
+            self.assertEqual(data["tree"], {"engine": plan["tree_engine"], "model": plan["tree_model"],
+                                            "gamma": plan["tree_gamma"], "double_precision": plan["double_precision"]})
+            self.assertEqual(plan["worker_threads_total"], 6)
+            self.assertEqual(plan["effective_workers"], 3)
+            self.assertEqual(plan["requested_device"], "auto")
+            self.assertIn(plan["effective_device"], ("auto", "cpu"))
+            short = self._dry_run("-i", fasta, "-o", dest, "--until", "align",
+                                  "-k", 1, "--device", "cpu", "--workers", 4)
+            self.assertEqual(short["stages"], ["qc", "align"])
+            self.assertEqual(short["replicates"], data["replicates"][:1])
+            self.assertEqual(short["effective_device"], "cpu")
+            self.assertEqual(short["effective_workers"], 1)
+            self.assertTrue(plan["filter_columns"])
+            passthrough = self._dry_run("-i", fasta, "-o", dest, "--until", "trim", "--max-gap", 1)
+            self.assertEqual(passthrough["stages"], ["qc", "align", "trim"])
+            self.assertFalse(passthrough["filter_columns"])
+            self.assertFalse(dest.exists())
+
+        with self.assertRaises(SystemExit) as exited, redirect_stdout(io.StringIO()) as help_text:
+            build_parser().parse_args(["run", "--help"])
+        self.assertEqual(exited.exception.code, 0)
+        self.assertIn("--dry-run", help_text.getvalue())
+        self.assertIn(f"balanced (K={len(data['replicates'])}, default)", " ".join(help_text.getvalue().split()))
+
+    def test_msa_dry_run_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dest = Path(td) / "inputs", Path(td) / "existing"
+            src.mkdir()
+            dest.mkdir()
+            (dest / "summary.json").write_bytes(b"prior summary")
+            msa = b">A\nAC-\n>B\nAT-\n>C\nCA-\n>D\nCT-\n"
+            (src / "b.faa.gz").write_bytes(gzip.compress(msa))
+            (src / "a.aln").write_bytes(msa)
+            (src / "ignore.txt").write_text("ignored")
+            plan = self._dry_run("--msa", src, "-o", dest, "--gpus", "0,2,4", "-t", 4,
+                                 "--force", "--until", "tree", "--max-gap", "1")
+            paths = [str((src / name).resolve()) for name in ("a.aln", "b.faa.gz")]
+            self.assertEqual(plan["msa_inputs"], paths)
+            self.assertEqual(plan["replicates"], [{"name": "a", "msa": paths[0]}, {"name": "b", "msa": paths[1]}])
+            self.assertEqual(plan["stages"], ["tree"])
+            self.assertFalse(plan["filter_columns"])
+            self.assertEqual(plan["effective_device"], "gpu")
+            self.assertEqual(plan["effective_workers"], 2)
+            self.assertEqual(plan["worker_threads_total"], 8)
+            second = self._dry_run("--msa", paths[1], paths[0], "-o", dest, "--preset", "accurate")
+            self.assertEqual(second["msa_inputs"], paths[::-1])
+            self.assertEqual(second["stages"], ["trim", "tree", "supermre", "analyze"])
+            self.assertTrue(second["refit_if_binary"])
+            self.assertEqual(list(dest.iterdir()), [dest / "summary.json"])
+            self.assertEqual((dest / "summary.json").read_bytes(), b"prior summary")
+
+    def test_dry_run_rejects_invalid_arguments(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"SUPERPHYLO_DEBUG": "0"}):
+            root = Path(td)
+            src = root / "rep.afa"
+            src.write_text(">A\nAC\n")
+            for bad in (["-i", str(root / "missing")], ["--msa", str(src), "-k", "1"],
+                        ["--msa", str(src), "--until", "align"], ["-i", str(src), "--max-gap", "nan"],
+                        ["-i", str(src), "--device", "cpu", "--gpus", "0"],
+                        ["-i", str(src), "--max-gap", "1.1"],
+                        ["--msa", str(src), "--engine", "veryfasttree", "--device", "gpu"],
+                        ["-i", str(src), "--alphabet", "protein", "--model", "gtr"]):
+                with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                    rc = cli_main(["run", "--dry-run", "-o", str(root / "unused"), *bad])
+                self.assertEqual(rc, 1, bad)
+                self.assertIn("superphylo: error:", stderr.getvalue())
+                self.assertFalse(stdout.getvalue())
+            self.assertFalse((root / "unused").exists())
 
     def test_cli_errors_and_quiet_analysis(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"SUPERPHYLO_DEBUG": "0"}):
@@ -79,6 +192,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                         code = cli_main(["analyze", "--tree", str(target)] + (["-q"] if quiet else []))
                     self.assertEqual(code, 0, err.getvalue())
                     self.assertIn("topology", json.loads(out.getvalue()))
+                    self.assertEqual(json.loads(out.getvalue())["support_kind"], "sh")
                     self.assertEqual(bool(err.getvalue()), not quiet)
                 with redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(cli_main(["analyze", "--tree", str(root / "missing"), "-q"]), 1)
@@ -118,6 +232,14 @@ class SuperPhyloTestSuite(unittest.TestCase):
             tree.write_text("((A,B),C,D);")
             long_name = "Taxon_" + "a" * 720
             tax.write_text(f"leaf_id\tphylum\nA\t{long_name}\nB\t{long_name}\nC\tY\nD\tY\n")
+            for binary, command in ((mre, "supermre"), (diag, "superphylo-diag")):
+                proc = subprocess.run([binary], capture_output=True, text=True, timeout=10)
+                self.assertGreater(proc.returncode, 0)
+                self.assertFalse(proc.stdout)
+                self.assertTrue(proc.stderr.startswith(f"{command}: error:"), proc.stderr)
+                proc = subprocess.run([binary, "--help"], check=True, capture_output=True, text=True)
+                self.assertIn("Usage:", proc.stdout)
+                self.assertFalse(proc.stderr)
             for sub in ("diagnose", "taxonomy", "benchmark", "transfer-support", "trim"):
                 for flag in ("-h", "--help"):
                     proc = subprocess.run([diag, sub, flag], check=True, capture_output=True, text=True)
@@ -353,7 +475,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 "((B1:0.1,B2:0.1)0.99:0.1,((B3:0.1,B4:0.1)0.98:0.1,(C1:0.1,R1:0.1)0.97:0.1)0.96:0.2)0.99:0.2);\n",
                 encoding="utf-8",
             )
-            # Replicates: 1 exact match + 5 where R1 jumps next to A4 (EBC = 1/6 = 0.167 < 0.20 -> RED_SH)
+            # One of six replicates contains the target split, giving EBC = 1/6.
             reps = []
             for idx in range(6):
                 rp = root / f"rep_{idx}.nwk"
@@ -419,7 +541,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 self.assertTrue((diag_out / "depth_summary.tsv").is_file())
                 self.assertTrue((diag_out / "red_flags.tsv").is_file())
                 self.assertTrue((diag_out / "rogue_taxa.tsv").is_file())
-                # R1 should appear as the top rogue taxon.
+                # R1 has the highest transfer-hit count.
                 rogue_lines = (diag_out / "rogue_taxa.tsv").read_text(encoding="utf-8").splitlines()
                 self.assertTrue(len(rogue_lines) >= 2 and "R1" in rogue_lines[1])
 
@@ -934,6 +1056,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                                                 "duplicate_sequences_removed", "output_tree_leaves", "leaf_set")],
                              [5, 4, 1, 4, "representatives"])
             self.assertEqual(first["taxonomy"]["ranks"]["family"]["n_replicates"], 2)
+            self.assertEqual(first["support_kind"], "ebc")
             self.assertEqual(first["diagnostics_consensus"]["support_kind"], "ebc")
             self.assertEqual(first["diagnostics_single_tree"]["support_kind"], "sh")
             self.assertEqual(set(build_leaf_hash_map(out / "superphylo.nwk")[0]), {"a:1", "b:2", "c:3", "d:4"})
@@ -994,10 +1117,12 @@ class SuperPhyloTestSuite(unittest.TestCase):
         tools = ToolPaths.discover()
         if tools.supermre is not None:
             p = subprocess.run([str(tools.supermre), "--version"], capture_output=True, text=True, check=True)
-            self.assertEqual(p.stdout.strip(), "supermre 1.0.0")
+            self.assertEqual(p.stdout.splitlines(), ["supermre 1.0.0"])
+            self.assertFalse(p.stderr)
         if tools.superphylo_diag is not None:
             p = subprocess.run([str(tools.superphylo_diag), "--version"], capture_output=True, text=True, check=True)
-            self.assertEqual(p.stdout.strip(), "superphylo-diag 1.0.0")
+            self.assertEqual(p.stdout.splitlines(), ["superphylo-diag 1.0.0"])
+            self.assertFalse(p.stderr)
 
         toy_dir = REPO_ROOT / "examples" / "toy_20seq"
         rep_files = sorted((toy_dir / "trees").glob("rep_*.nwk"))
@@ -1013,7 +1138,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 meta = build_consensus(rep_files, cons, supermre_bin=tools.supermre, edge_table=edge_tsv)
                 self.assertEqual(meta["n_leaves"], 20)
                 self.assertTrue(edge_tsv.is_file())
-                # SuperMRE recovers ground truth strictly better than rep_0
+                # Compare the consensus and first replicate against the toy reference tree.
                 self.assertLess(normalized_rf(cons, truth), normalized_rf(rep_files[0], truth))
 
             rc = cli_main(

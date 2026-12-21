@@ -17,17 +17,16 @@
 
 ## 2. Sequence Headers Contain `:`, `(`, `)`, `,`, or Spaces (Truncated Tip Labels)
 
-**Symptom**: Databases like LucaProt/RVMT often use headers like `>SG001|contig123:75-340`. Raw FastTree/VeryFastTree strips everything from the first `:` onward, causing duplicate tip names or mismatches against `taxonomy.tsv`.
+A colon in an unquoted Newick label can be parsed as a branch-length delimiter. For example, `>SG001|contig123:75-340` contains a colon in its sequence ID.
 
-**Fix**:
-- `superphylo run` enables `--sanitize-ids auto` by default: it detects unsafe IDs during Stage 1 QC, replaces them with clean tokens (`SP0000001`, ...), records the mapping in `work/qc/id_map.tsv`, and restores the exact original (properly Newick-quoted) labels on `superphylo.nwk`.
+- For FASTA input, `--sanitize-ids auto` maps unsafe IDs to tokens during QC. The ID is the first whitespace-delimited header field. The pipeline uses `work/qc/id_map.tsv` to restore the recorded IDs for retained leaves, quoting them in `superphylo.nwk` where required.
 - If you already ran tree inference externally and have quoted IDs in your Newick file (`'SG001|contig123:75-340'`), both `supermre` and `superphylo-diag` parse single- and double-quoted Newick labels natively.
 
 ---
 
 ## 3. `Unknown leaf label` or `Leaf count mismatch` in `supermre` / `superphylo-diag`
 
-**Symptom**: `[supermre error] Unknown leaf label ...` when combining replicate trees.
+**Symptom**: `supermre: error: Unknown leaf label ...` when combining replicate trees.
 
 **Cause**: All replicate trees passed to `supermre` or `superphylo-diag diagnose` must share the **exact same taxon set**. Common causes include:
 - One replicate failed silently or was truncated mid-write,
@@ -53,7 +52,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON && cmake --build bu
 
 ---
 
-## 5. Out of Space in `/dev/shm` During Large Runs (`> 100K` Taxa)
+## 5. Out of Space in `/dev/shm` During Alignment Staging
 
 **Symptom**: `No space left on device` while decompressing `.afa.zst` alignments inside a Docker container (default Docker `/dev/shm` is only 64 MB) or a small-tmpfs node.
 
@@ -79,10 +78,10 @@ Check the staging path and estimated size in progress output. Reduce concurrent 
 ## 7. Frequently Asked Questions
 
 ### Q: Why does `superphylo.nwk` contain multifurcations (polytomies) by default?
-For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Phase-2 residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
+For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
 
 ### Q: When I use `--refit` (or `--preset accurate`), do I lose EBC support values?
-SuperPhylo transfers EBC back to the refitted tree and checks leaf sets, topology and support coverage. See `work/logs/refit.log` for the tree-engine log. A multifurcating consensus skips refitting.
+SuperPhylo transfers EBC for matching splits and checks leaf sets, topology and support coverage. See `work/logs/refit.log` for the tree-engine log. A multifurcating consensus skips refitting.
 
 ### Q: Can I run `superphylo analyze` on trees built with IQ-TREE, RAxML-NG, or FastTree?
 Supply Newick trees with matching unique leaf labels. Specify `--support-kind ebc` for a consensus or `--support-kind unknown` for uninterpreted labels.

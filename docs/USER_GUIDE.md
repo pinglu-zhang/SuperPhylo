@@ -1,6 +1,6 @@
 # User Guide (`superphylo run`)
 
-`superphylo run` executes the complete six-stage perturbation-ensemble phylogenetics pipeline:
+`superphylo run` can start from FASTA or supplied alignments. A full FASTA run uses six stages.
 
 ```text
 [1/6 QC] -> [2/6 MSA] -> [3/6 Trim] -> [4/6 Tree] -> [5/6 SuperMRE (+ optional Refit)] -> [6/6 Analyze]
@@ -10,13 +10,29 @@ On restart, SuperPhylo validates the input hashes, effective options, engine ide
 
 ---
 
+## Preview a run
+
+```bash
+superphylo run -i seqs.fa -o out_dir --workers 3 -t 4 --device cpu --dry-run
+superphylo run --msa alignments/ -o from_msa --until tree --dry-run
+```
+
+Read the JSON on stdout to check the ordered inputs, replicate names, stages and thread budget.
+The first example schedules up to three workers with four threads each. The second starts
+with supplied alignments and stops after tree inference. Remove `--dry-run` to execute.
+
+Previewing only checks options, paths and file metadata. It leaves the output path untouched,
+including when `--force` is set. Sequence QC, alphabet detection, checkpoint reuse and tool
+version and CUDA checks are deferred. Use `superphylo check` for executable probes.
+See the [plan fields](CLI_REFERENCE.md#execution-plan).
+
 ## 1. Choosing a Preset & Replicate Count
 
 | Preset | Replicates (`K`) | Branch-Length Refit | Recommended Use Case |
 | :--- | :---: | :---: | :--- |
-| `--preset fast` | `9` | Off | Quick exploratory triage on very large datasets |
+| `--preset fast` | `9` | Off | First nine entries of the default schedule |
 | `--preset balanced` *(default)* | `25` | Off | Stratified ensemble (`none_0` + 4 guide-tree perms × 6 seeds) |
-| `--preset accurate` | `25` | **On** (`--refit`) | Request ML lengths on a binary consensus and retain EBC supports |
+| `--preset accurate` | `25` | On (`--refit`) | Refit branch lengths on a binary consensus and transfer EBC labels |
 
 For FASTA input, `-k` sets a positive replicate count. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`.
 
@@ -55,10 +71,7 @@ Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the
 
 ### Multi-GPU Execution
 
-Pass unique nonnegative CUDA indices with `--gpus`. One worker per listed GPU runs up to the replicate count. Each process sees its assigned device in `CUDA_VISIBLE_DEVICES`. The scheduler does the following.
-- Spawns one concurrent worker per GPU with isolated `CUDA_VISIBLE_DEVICES`
-- Passes `-gpu` to `SuperMUSCLE` during Stage 2
-- Passes `-ext CUDA` to `SuperFastTree` during Stage 4
+Pass unique nonnegative CUDA indices with `--gpus`. One worker per listed GPU runs up to the replicate count. Each process sees its assigned device in `CUDA_VISIBLE_DEVICES`. The scheduler passes `-gpu` to SuperMUSCLE and `-ext CUDA` to SuperFastTree.
 
 ```bash
 # Run across 4 GPUs (16 CPU threads per worker)
@@ -71,13 +84,14 @@ superphylo run -i seqs.fa -o out_dir --gpus 0,1,2,3 -t 16
 # Force single GPU (device 0)
 superphylo run -i seqs.fa -o out_dir --device gpu --gpus 0 -t 16
 
-# CPU-only mode with 4 concurrent replicate workers × 16 threads each (64 cores total)
+# CPU-only mode with 4 concurrent replicate workers × 16 threads each (64 threads total)
 superphylo run -i seqs.fa -o out_dir --device cpu --workers 4 -t 16
 ```
 `--device cpu` rejects `--gpus` and sets `-ext NONE` on the tree engine. `--device gpu` or a GPU list requires CUDA builds. In automatic mode without a list, SuperMUSCLE uses CPU and the tree engine chooses its backend. See the engine logs for actual dispatch and fallback.
 
 `work/run_config.json` records `requested_device`, `effective_device`, `effective_workers`, `threads` and `worker_threads_total`. The total is a scheduling budget for concurrent alignment or tree workers. OpenMP may cap actual thread counts. Threads and workers must be positive.
-> **Tip**: On datasets with `>150,000` sequences, keep `--workers` modest (e.g., `1–4` on CPU or `1` worker per GPU) so peak RAM stays safely within node memory.
+
+Choose a worker count that fits available memory. Measure peak usage with one worker before increasing concurrency.
 
 ---
 
@@ -108,12 +122,12 @@ Each file supplies one replicate. Directories are scanned in sorted order for `.
   - Protein models are `lg`, `wag` and `jtt`. JTT uses the engine default. Nucleotide models are `gtr` and `jc`.
 - **Reversible Newick ID Sanitization (`--sanitize-ids auto`, default)**:
   - The first whitespace-delimited token after `>` is the ID. Empty headers, duplicate IDs, empty or all-gap records and fewer than four distinct sequences fail QC. Choose `auto` or `always` for Newick punctuation in IDs.
-  - With `--sanitize-ids auto`, SuperPhylo detects unsafe IDs, maps them to clean tokens (`SP0000001`, ...) in `work/qc/id_map.tsv`, runs all stages safely, and **restores the exact original labels** (properly Newick-quoted) onto `superphylo.nwk`.
+  - With `--sanitize-ids auto`, the pipeline records unsafe ID mappings in `work/qc/id_map.tsv`. It restores the recorded IDs of retained leaves in `superphylo.nwk` with Newick quoting as needed. Header descriptions are excluded.
 - **Exact-Sequence Deduplication (`--dedup`)**:
   - Only the first member of each group of identical sequences appears in the tree. Removed members are never reinserted. `work/qc/dedup_map.tsv` links every member to its representative. The report and summary show input, representative, removed and output leaf counts.
   - Use original IDs in `--tax`. The pipeline maps them to working IDs for all replicate trees. Diagnostic tables and iTOL annotations use the final leaf IDs.
 - **Streaming Gap Trimming (`--max-gap 0.90`, default)**:
-  - Powered by native C++ `superphylo-diag trim` (`O(ncols)` RAM, two-pass streaming), keeping columns with `<= 90%` gaps.
+  - Use a fraction in [0, 1]. The native `superphylo-diag trim` command reads the alignment twice and retains columns with at most 90% gaps by default.
 - **`/dev/shm` Staging (`--no-shm` to disable)**:
   - Compressed alignments can use shared memory while a native tool reads them. A free-space check accounts for concurrent reservations. Use `--no-shm` to stage on disk.
 
@@ -121,16 +135,15 @@ Each file supplies one replicate. Directories are scanned in sorted order for `.
 
 ## 6. Staged Execution, Resuming & Logging
 
-- **Stop cleanly after a specific stage** with `--until`:
-  - Choices: `qc`, `align`, `trim`, `tree`, `supermre`, `analyze` (default).
-  - To use trimmed alignments on a different host, pass the copied directory via `--msa` with `--max-gap 1.0`.
-- **Force recomputation** with `--force`: ignores checkpoints and moves prior analysis folders and reports to `work/previous_analysis_*`.
-- **Progress vs. JSON output**:
-  - Stage progress (`[1/6 QC]`, `[2/6 MSA]`, ...) is printed to **`stderr`**.
-  - Final structured `summary.json` payload is printed to **`stdout`**, so `superphylo run ... > run_summary.json` always yields clean JSON.
-  - Pass `-q / --quiet` to silence `stderr` progress lines.
-- **Per-replicate Engine Logs**:
-  - Live stderr is archived in `work/logs/msa/<rep>.log`, `work/logs/trees/<rep>.log` and `work/logs/refit.log`. Failure messages identify the log and show up to 25 lines per stream from the last 16 KiB. Set `SUPERPHYLO_DEBUG=1` or use `--debug` for a traceback.
+Use `--until` to stop after `qc`, `align`, `trim`, `tree`, `supermre` or `analyze` (default).
+To use trimmed alignments on another host, pass the copied directory via `--msa` with `--max-gap 1.0`.
+With `--force`, a run ignores checkpoints and moves prior analysis folders and reports to `work/previous_analysis_*`.
+
+Stage progress goes to stderr. Use `-q` or `--quiet` to suppress it. On success, stdout contains the JSON summary or, with `--dry-run`, the plan.
+
+Engine logs are in `work/logs/msa/<rep>.log`, `work/logs/trees/<rep>.log` and `work/logs/refit.log`.
+Failure messages identify the log and show up to 25 lines per stream from the last 16 KiB.
+Set `SUPERPHYLO_DEBUG=1` or use `--debug` for a traceback.
 
 ---
 
@@ -140,7 +153,7 @@ This layout shows a complete FASTA run with at least two replicate trees. `--msa
 
 ```text
 <out_dir>/
-├── superphylo.nwk                  # Final SuperMRE consensus tree (original IDs restored; EBC supports preserved even with --refit)
+├── superphylo.nwk                  # Final SuperMRE consensus tree (retained sequence IDs and EBC labels)
 ├── summary.json                    # Machine-readable QC, consensus, diagnostics, taxonomy & timing summary
 ├── report.md                       # Markdown diagnostic report
 ├── diagnostics/
@@ -163,6 +176,8 @@ This layout shows a complete FASTA run with at least two replicate trees. `--msa
     ├── consensus_raw.nwk           # Before optional length refit and ID restoration
     └── logs/                       # msa/, trees/ and optional refit.log
 ```
+
+In `summary.json`, the top-level `support_kind` is `ebc` for the SuperMRE consensus. The `diagnostics_single_tree` section uses `sh`.
 
 Both diagnostic folders contain `edges_diagnostics.tsv`, `depth_summary.tsv`, `red_flags.tsv` and `diagnostics_summary.json`. Native TBE analysis also writes `rogue_taxa.tsv`. For standalone analysis of a SuperMRE consensus, use `superphylo analyze --support-kind ebc`. The default `sh` applies to single ML trees.
 

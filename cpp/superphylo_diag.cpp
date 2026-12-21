@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // superphylo-diag: Native C++17 + OpenMP diagnostic, scoring, support-transfer,
 // and streaming MSA trimming kernel for SuperPhylo.
 // g++ -O3 -std=c++17 -fopenmp -Wall -Wextra superphylo_diag.cpp -o bin/superphylo-diag
@@ -412,7 +413,7 @@ struct DiagTierStats {
     int sh_high_red = 0;
     double sum_ebc = 0.0;
     int tbe_evaluated = 0;
-    int tbe_low_20 = 0; // true deep conflict (even Pert-TBE <= 0.20)
+    int tbe_low_20 = 0; // Splits with transfer-tolerance frequency <= 0.20
 };
 
 static int cmd_diagnose(int argc, char **argv) {
@@ -1468,17 +1469,19 @@ static int cmd_trim(int argc, char **argv) {
     return 0;
 }
 
-static void print_help(const char *prog) {
-    fprintf(stderr,
-            "superphylo-diag v1.0.0 - C++17 phylogenetic diagnostic & utility kernel\n"
+static void print_help(const char *prog, FILE *stream = stderr) {
+    fprintf(stream,
+            "superphylo-diag 1.0.0 - Phylogenetic diagnostics and alignment utilities\n"
             "Usage: %s <subcommand> [options]\n\n"
             "Subcommands:\n"
-            "  diagnose          Depth-stratified EBC vs SH traffic-light & Perturbation-TBE rogue diagnostics\n"
+            "  diagnose          Compare replicate split frequencies and local support by depth\n"
             "                    --support-kind sh|ebc|bootstrap|unknown (default sh)\n"
-            "  taxonomy          Exact unrooted clade F1, ensemble monophyly & shattered-clade anatomy\n"
+            "  taxonomy          Measure clade F1 and monophyly across replicate trees\n"
             "  benchmark         Reference-tree RF/Precision/Recall/F1 stratified by relative or absolute depth\n"
             "  transfer-support  Transfer split supports (EBC) onto a branch-length-refitted tree\n"
-            "  trim              Two-pass O(ncols)-RAM streaming MSA gap-column trimmer\n",
+            "  trim              Filter alignment columns by gap fraction in two passes\n\n"
+            "  -h, --help        Show usage\n"
+            "  -v, --version     Print version and exit\n",
             prog);
 }
 
@@ -1486,6 +1489,7 @@ static void print_help(const char *prog) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
+        fprintf(stderr, "superphylo-diag: error: missing subcommand\n");
         print_help(argv[0]);
         return 1;
     }
@@ -1510,7 +1514,7 @@ int main(int argc, char **argv) {
             }
         }
         if (cmd == "-h" || cmd == "--help") {
-            print_help(argv[0]);
+            print_help(argv[0], stdout);
             return 0;
         } else if (cmd == "-v" || cmd == "--version") {
             printf("superphylo-diag 1.0.0\n");
@@ -1526,12 +1530,12 @@ int main(int argc, char **argv) {
         } else if (cmd == "trim") {
             return cmd_trim(argc - 2, argv + 2);
         } else {
-            fprintf(stderr, "[superphylo-diag error] Unknown subcommand: %s\n", cmd.c_str());
+            fprintf(stderr, "superphylo-diag: error: Unknown subcommand: %s\n", cmd.c_str());
             print_help(argv[0]);
             return 1;
         }
     } catch (const exception &ex) {
-        fprintf(stderr, "[superphylo-diag error] %s\n", ex.what());
+        fprintf(stderr, "superphylo-diag: error: %s\n", ex.what());
         return 1;
     }
 }

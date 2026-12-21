@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stage 4: Replicate ML tree inference via SuperFastTree/VeryFastTree with multi-GPU & /dev/shm staging."""
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def build_model_flags(tree_model: str, alphabet: str) -> List[str]:
 MSA_EXTENSIONS = (".afa", ".fa", ".fasta", ".aln", ".faa", ".fna")
 
 
-def _clean_msa_stem(msa: Path) -> str:
+def msa_stem(msa: Path) -> str:
     if msa.suffix.lower() in (".gz", ".zst"):
         msa = msa.with_suffix("")
     return msa.stem
@@ -61,7 +62,7 @@ def _clean_msa_stem(msa: Path) -> str:
 def validate_stems(files: List[Path]) -> None:
     seen = {}
     for path in files:
-        key = _clean_msa_stem(path).casefold()
+        key = msa_stem(path).casefold()
         if key in seen:
             raise ValueError(f"MSA output stem collision between {seen[key]} and {path}")
         seen[key] = path
@@ -112,7 +113,7 @@ def run_tree_ensemble(
     counter_lock = threading.Lock()
 
     def infer_one(msa: Path) -> Path:
-        stem = _clean_msa_stem(msa)
+        stem = msa_stem(msa)
         out_nwk = out_dir / f"{stem}.nwk"
         done_json = out_dir / f"{stem}.done.json"
         parent = msa.with_name(f"{stem}.trim.done.json") if from_trim else None

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unified command-line interface for SuperPhylo (run, analyze, check)."""
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
 from .analysis.topology import inspect_tree
 from .config import PRESETS, RunConfig, ToolPaths
-from .pipeline import run_pipeline
+from .pipeline import RUN_STAGES, run_pipeline
 from .runner import log_progress, write_json_atomic
 
 
@@ -107,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. run
     p_run = sub.add_parser(
         "run",
-        help="Run end-to-end SuperPhylo workflow (FASTA or --msa -> SuperFastTree -> SuperMRE -> analysis)",
+        help="Build a consensus tree from sequences or alignments",
     )
     inp = p_run.add_mutually_exclusive_group(required=True)
     inp.add_argument("-i", "--input", type=Path, help="Input FASTA file (.fa/.fasta/.gz/.zst)")
@@ -126,9 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-k", "--replicates", type=int, default=None, help="Override perturbation replicate count")
     p_run.add_argument(
         "--until",
-        choices=["qc", "align", "trim", "tree", "supermre", "analyze"],
+        choices=RUN_STAGES,
         default="analyze",
-        help="Stop cleanly after a specific pipeline stage",
+        help="Stop after the selected pipeline stage",
     )
     p_run.add_argument("--tax", type=Path, default=None, help="Optional taxonomy TSV for monophyly/Clade F1")
     p_run.add_argument(
@@ -156,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="superfasttree",
         help="ML tree inference engine",
     )
-    p_run.add_argument("--max-gap", type=float, default=0.90, help="Max column gap fraction kept (1.0 = no trim)")
+    p_run.add_argument("--max-gap", type=float, default=0.90, help="Maximum column gap fraction in [0, 1] (1 disables filtering)")
     p_run.add_argument("--strict-binary", action="store_true", help="Disable SuperMRE Proj20 unsupported collapse")
     p_run.add_argument(
         "--collapse-proj",
@@ -171,13 +172,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max exact replicate count eligible for SuperMRE collapse (default: 1)",
     )
     p_run.add_argument("--keep-work", action="store_true", help="Keep uncompressed intermediate raw MSAs")
+    p_run.add_argument("--dry-run", action="store_true",
+                       help="Print the JSON plan without writing files or running external tools")
     p_run.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
     p_run.add_argument("-q", "--quiet", action="store_true", help="Suppress stage progress messages on stderr")
 
     # 2. analyze
     p_ana = sub.add_parser(
         "analyze",
-        help="Downstream phylogenetic diagnostics, taxonomy anatomy, benchmark, convergence & iTOL export",
+        help="Inspect a tree, compare replicates and export diagnostics",
     )
     p_ana.add_argument("--support-kind", choices=["sh", "ebc", "bootstrap", "unknown"], default="sh",
                        help="Internal label type. Use ebc for SuperMRE trees.")
@@ -264,7 +267,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             log_progress(f"[analyze] {message}", quiet=args.quiet)
 
         progress(f"Reading {args.tree}")
-        result: Dict = {"output_tree": str(args.tree)}
+        result: Dict = {"output_tree": str(args.tree), "support_kind": args.support_kind}
         rep_paths: Optional[List[Path]] = None
         if args.replicates is not None:
             rep_paths = _expand_tree_args(args.replicates)
@@ -373,7 +376,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             force=args.force,
             quiet=args.quiet,
         )
-        res = run_pipeline(cfg)
+        res = run_pipeline(cfg, dry_run=args.dry_run)
         print(json.dumps(res, indent=2))
         return 0
 

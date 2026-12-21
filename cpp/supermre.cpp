@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // SuperMRE: Landmark-guided Tree-Median Extended Majority-Rule Consensus
 // g++ -O3 -std=c++17 -fopenmp supermre.cpp -o supermre
 // supermre [options] out.nwk tree1.nwk [tree2.nwk ...]
@@ -323,21 +324,21 @@ struct Counts {
 struct Consensus {
     int n;
     vector<int> parent, size, proj_count;
-    vector<char> is_phase2;
+    vector<char> is_residual;
     vector<Key> key;
 
-    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), proj_count(n+1, 0), is_phase2(n+1, 0), key(n+1) {
+    explicit Consensus(int n) : n(n), parent(n+1, n), size(n+1, 1), proj_count(n+1, 0), is_residual(n+1, 0), key(n+1) {
         parent[0] = -1;
         parent[n] = 0;
         size[n] = n-1;
         for (int i = 0; i < n; ++i) key[i] = tag(i);
     }
 
-    int add(int p, int leaves, Key k, int pcnt = 0, char p2 = 0) {
+    int add(int p, int leaves, Key k, int pcnt = 0, char residual = 0) {
         parent.push_back(p);
         size.push_back(leaves);
         proj_count.push_back(pcnt);
-        is_phase2.push_back(p2);
+        is_residual.push_back(residual);
         key.push_back(k);
         return (int)parent.size()-1;
     }
@@ -1092,9 +1093,7 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
         return a.key.a < b.key.a;
     });
     for (auto &e : votes) {
-        // Phase-1 anti-poisoning gate on large landmark polytomies (d >= 64):
-        // prevent unsupported splits (< collapse_proj) from fusing backbone
-        // clades before Phase-2 resolves the clean residual polytomy.
+        // Filter weakly supported landmark splits before resolving residual polytomies.
         if (!anchors.empty() && d >= 64 && r >= 3 && collapse_exact >= 0 && collapse_proj > 0.0 &&
             e.exact <= collapse_exact && ((double)e.count / (double)r + 1e-12 < collapse_proj)) continue;
         tree.offer(e,profile[e.tree]);
@@ -1103,14 +1102,14 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
     return {move(tree.parent), move(tree.support)};
 }
 
-static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res, char p2) {
+static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res, char residual) {
     const auto &p = res.parent;
     const auto &sup = res.support;
     int d = (int)ch.size()+1, m = (int)p.size();
     vector<int> id(m), children(m);
     copy(ch.begin(),ch.end(),id.begin()+1);
     id[d] = u;
-    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{},sup[i],p2);
+    for (int i = d+1; i < m; ++i) id[i] = c.add(u,0,{},sup[i],residual);
     for (int i = 1; i < m; ++i) if (i != d) {
         c.parent[id[i]] = id[p[i]];
         ++children[p[i]];
@@ -1126,7 +1125,7 @@ static void install(Consensus &c, int u, const vector<int> &ch, const Resolution
 }
 
 static void refine(Consensus &c, const vector<Index> &index, const Counts &counts,
-                   int collapse_exact, double collapse_proj, char p2) {
+                   int collapse_exact, double collapse_proj, char residual) {
     Layout layout(c);
     int r = (int)index.size(), m = (int)layout.polytomies.size();
     vector<int> offset(m+1);
@@ -1168,13 +1167,13 @@ static void refine(Consensus &c, const vector<Index> &index, const Counts &count
     }
     for (int i = 0; i < m; ++i) {
         int u = layout.polytomies[i];
-        install(c,u,layout.ch[u],solutions[i],p2);
+        install(c,u,layout.ch[u],solutions[i],residual);
     }
 }
 
 // Collapse splits that fail both raw exact replication (count <= collapse_exact)
 // and landmark-polished projection consensus (proj_count / r < threshold).
-// Phase-2 residual splits require majority projection consensus (>= 0.50).
+// Residual splits use a minimum projection threshold of 0.50.
 static int collapse_unsupported(Consensus &c, Counts &counts, int r,
                                 int collapse_exact, double collapse_proj,
                                 vector<char> &dropped_mask) {
@@ -1184,7 +1183,7 @@ static int collapse_unsupported(Consensus &c, Counts &counts, int r,
     int dropped = 0;
     for (int u = c.n + 1; u < m; ++u) {
         double proj_frac = (double)c.proj_count[u] / (double)r;
-        double thr_u = c.is_phase2[u] ? max(collapse_proj, 0.50) : collapse_proj;
+        double thr_u = c.is_residual[u] ? max(collapse_proj, 0.50) : collapse_proj;
         if (counts[c.key[u]].count <= collapse_exact && proj_frac + 1e-12 < thr_u) {
             dropped_mask[u] = 1;
             ++dropped;
@@ -1284,14 +1283,14 @@ static void append_tree_list(const string &list_path, vector<string> &paths) {
     }
 }
 
-static void print_usage(const char *prog) {
-    fprintf(stderr,
-            "SuperMRE v1.0.0 - Landmark-guided Tree-Median Extended Majority-Rule Consensus\n"
+static void print_usage(const char *prog, FILE *stream = stderr) {
+    fprintf(stream,
+            "SuperMRE 1.0.0 - Build a consensus tree from Newick replicates\n"
             "Usage: %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
             "Options:\n"
             "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default 0.20, 0 disables)\n"
             "  --collapse-exact <int>   Max exact replicate count eligible for collapse (default: 1)\n"
-            "  --strict-binary          Disable unsupported split collapse (output strictly binary tree)\n"
+            "  --strict-binary          Disable unsupported split collapse\n"
             "  --edge-table <tsv>       Write per-edge consensus EBC/projection statistics TSV\n"
             "  -l, --list <file>        Read replicate tree paths from file (one path per line)\n"
             "  -t, --threads <int>      Number of OpenMP threads\n"
@@ -1313,7 +1312,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; ++i) {
             string arg = argv[i];
             if (arg == "-h" || arg == "--help") {
-                print_usage(argv[0]);
+                print_usage(argv[0], stdout);
                 return 0;
             } else if (arg == "-v" || arg == "--version") {
                 printf("supermre 1.0.0\n");
@@ -1341,6 +1340,7 @@ int main(int argc, char **argv) {
         }
 
         if (positional.empty()) {
+            fprintf(stderr, "supermre: error: missing output path\n");
             print_usage(argv[0]);
             return 1;
         }
@@ -1361,6 +1361,7 @@ int main(int argc, char **argv) {
             if (positional[i].find('@') == 0) inputs.push_back(positional[i].substr(1));
         check_outputs(inputs, {out_path, edge_table_path});
         if (tree_paths.empty()) {
+            fprintf(stderr, "supermre: error: supply at least one replicate tree\n");
             print_usage(argv[0]);
             return 1;
         }
@@ -1433,7 +1434,7 @@ int main(int argc, char **argv) {
         check_stdout();
         return 0;
     } catch (const exception &ex) {
-        fprintf(stderr, "[supermre error] %s\n", ex.what());
+        fprintf(stderr, "supermre: error: %s\n", ex.what());
         return 1;
     }
 }

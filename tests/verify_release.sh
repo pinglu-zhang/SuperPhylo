@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Run on a Linux x86-64-v3 host from a workspace containing all three repositories.
 set -euo pipefail
 
@@ -69,7 +70,11 @@ cp -R "$phy"/{src,README.md,LICENSE,pyproject.toml} "$work/pkg/"
 python3 -m pip install --no-deps --target "$work/python" "$work/pkg"
 export PYTHONPATH="$work/python"
 cli="$work/python/bin/superphylo"
-"$cli" --version
+"$cli" --version | grep -Fx 'superphylo 1.0.0'
+"$cli" --help | grep -F 'analyze'
+"$cli" run --help | grep -F -- '--dry-run'
+"$SUPERPHYLO_SUPERMRE" --help | grep -F 'Usage:'
+"$SUPERPHYLO_DIAG" --help | grep -F 'Usage:'
 
 tree_options=(-DUSE_CUDA=OFF)
 device=(--device cpu)
@@ -106,6 +111,18 @@ PY
 PYTHONPATH="$phy/src" python3 -m unittest discover -s "$phy/tests" -v
 
 toy="$phy/examples/toy_20seq"
+"$cli" run --dry-run -i "$toy/seqs.fa" -o "$work/unused" --device cpu --workers 2 -t 3 > "$work/plan.json"
+test ! -e "$work/unused"
+python3 - "$work/plan.json" "$phy/workflows/default_p25.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+plan, defaults = (json.loads(Path(name).read_text()) for name in sys.argv[1:])
+assert plan["dry_run"] and plan["effective_device"] == "cpu"
+assert plan["worker_threads_total"] == 6 and plan["replicates"] == defaults["replicates"]
+assert plan["stages"] == ["qc", "align", "trim", "tree", "supermre", "analyze"]
+assert plan["probes"]["superfasttree"]["executable"]
+PY
 for sub in diagnose taxonomy benchmark transfer-support trim; do
     "$SUPERPHYLO_DIAG" "$sub" --help | grep -F "$sub"
 done

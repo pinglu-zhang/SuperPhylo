@@ -26,7 +26,7 @@ The default thresholds classify support on a single ML tree (`--support-kind sh`
 | `RED_SH` | EBC < 0.20 and SH ≥ 0.95 | `#D73027` |
 | `UNSUPPORTED` | EBC < 0.20 and SH below 0.95 or unavailable | `#999999` |
 
-`depth_summary.tsv` uses `green_total` and the JSON tiers use `green`. Both include `gold`. The report calls this “Green (incl. Gold)”. The legacy fields `sh_ge_95`, `sh_ge_95_red` and the rate among high-SH splits follow the actual `sh_red` threshold (default 0.95). The rate is a percentage of high-SH splits. `mean_ebc`, `rel_depth`, `ebc` and available `sh_support` values are fractions.
+`depth_summary.tsv` uses `green_total` and the JSON tiers use `green`. Both include `gold`. The report calls this “Green (incl. Gold)”. The legacy fields `sh_ge_95`, `sh_ge_95_red` and the rate among high-SH splits follow the actual `sh_red` threshold (default 0.95). The rate is the percentage of high-SH splits with low EBC. It does not measure errors against a reference tree. `mean_ebc`, `rel_depth`, `ebc` and available `sh_support` values are fractions.
 
 `red_flags.tsv` contains all `RED_SH` rows, including shallow splits. `report.md` shows up to 20 mid/deep rows by descending minor clade size, then ascending EBC. In `run` these flags come from `diagnostics/single_tree/`. See the [separate directory layouts](USER_GUIDE.md#7-output-from-superphylo-run).
 
@@ -38,21 +38,23 @@ Native `diagnose` selects mid/deep splits with minor side size p ≥ 3 and EBC �
 
 - `mean_transfer` is the mean minimum transfer distance d over replicates.
 - `pert_tbe` averages `1 − d/(p−1)`. `pert_tbe_tol` is the fraction with `d ≤ floor(tbe_max_frac × p)`, using 0.05 by default. Negative values mark unevaluated edges.
-- `tbe_true_conflict` counts evaluated splits with `pert_tbe_tol ≤ 0.20`. This label describes an operational threshold. Low recovery alone cannot establish the cause of disagreement.
+- `tbe_true_conflict` counts evaluated splits with `pert_tbe_tol ≤ 0.20`. In the report, the low band is ≤20%, the high band is ≥80%, and intermediate values lie between them. Low recovery alone cannot establish the cause of disagreement.
 - `rogue_taxa.tsv` lists up to 500 leaves with attributed transfers. Attribution uses `0 < d < p−1` and `d ≤ max(5, floor(tbe_max_frac × p))`. It can include distances above the tolerance.
 
 The Python fallback records `backend: "python"` and `unavailable_metrics`. It lacks transfer distances and rogue attribution. Taxonomy lacks best-edge support and top interleaved taxa. Reference comparison retains RF, precision, recall and F1 but omits native timing.
+
 ---
 
 ## 4. SuperMRE (`Proj20`) Consensus & Unsupported Collapse
 
 With `--strict-binary` the consensus retains resolutions that would otherwise be eligible for collapse.
 
-**SuperMRE (`bin/supermre`)** combines:
+SuperMRE uses the following rules.
+
 1. Scale-free evidence weighting (`w_e = s_e · l_e / (l_e + median_l)`),
 2. Strict-majority backbone locking (`> R/2`),
 3. Landmark-guided tree-median projection and modal attachment. Root-invariant damping reduces the weight of a polished split using the minimum observed frequency of staying on one side among sufficiently large regrafted clades whose attachment votes cross that split.
-4. For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Phase-2 residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
+4. For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
 
 To obtain a strictly binary tree (e.g. when required by downstream tools that reject polytomies), pass `--strict-binary`:
 
@@ -66,7 +68,7 @@ superphylo run -i seqs.fa -o out_dir --strict-binary
 
 ## 5. Multi-Rank Taxonomy & Shattered-Clade Anatomy
 
-Supply any tab-separated taxonomy table with `--tax taxonomy.tsv` (first column = `leaf_id`; remaining columns = any taxonomic ranks such as `phylum`, `class`, `order`, `family`, `genus`):
+Supply a tab-separated taxonomy table with `--tax taxonomy.tsv` (first column = `leaf_id`; remaining columns = any taxonomic ranks such as `phylum`, `class`, `order`, `family`, `genus`):
 
 ```tsv
 leaf_id	phylum	class
@@ -88,7 +90,7 @@ Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is
 
 ## 6. Replicate Convergence Curve (`--convergence`)
 
-Add `--convergence` to `superphylo analyze` to verify whether your ensemble size `K` has converged:
+Use `--convergence` to compare nRF across the evaluated replicate counts.
 
 ```bash
 superphylo analyze \

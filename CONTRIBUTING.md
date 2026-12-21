@@ -1,7 +1,5 @@
 # Contributing to SuperPhylo
 
-Thank you for your interest in contributing to **SuperPhylo**!
-
 ## Reporting Issues
 
 Please open an issue at <https://github.com/pinglu-zhang/SuperPhylo/issues> and include:
@@ -11,17 +9,16 @@ Please open an issue at <https://github.com/pinglu-zhang/SuperPhylo/issues> and 
 3. OS, CPU/GPU model, compiler (`g++ --version`), and Python version (`python3 --version`)
 4. Minimal reproducible input files (if possible)
 
-## Development & Testing Guidelines
+## Development and tests
 
-- **C++17 Zero-Warning Standard**: Both `cpp/supermre.cpp` and `cpp/superphylo_diag.cpp` must compile cleanly with:
-  ```bash
-  make PORTABLE=1 CXXFLAGS="-O3 -std=c++17 -fopenmp -march=x86-64-v3 -Wall -Wextra -Werror"
-  ```
-- **C++ / Python Parity**: Any change to diagnostic, taxonomy, benchmark, trimming, or support-transfer behavior must maintain parity between the C++17 kernel and the pure-Python fallback.
-- **Run Full Test Suite Before Submitting a PR**:
-  ```bash
-  PYTHONPATH=src python3 -m unittest discover -s tests -v
-  ```
+Build both native programs and run the test suite from the repository root on an x86-64-v3 host.
+
+```bash
+make PORTABLE=1 CXXFLAGS="-O3 -std=c++17 -fopenmp -march=x86-64-v3 -Wall -Wextra -Werror"
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Keep the native and Python implementations consistent on shared metrics. Document unavailable metrics explicitly. See the [release checks](docs/VALIDATION.md) for testing with both external programs.
 
 ## License
 

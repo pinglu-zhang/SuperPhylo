@@ -1,13 +1,14 @@
-# SuperPhylo 1-Minute Toy Demo (`toy_20seq`)
+# A 20-taxon example for consensus and diagnostics
 
-This synthetic 20-taxon dataset lets you verify `supermre` and `superphylo analyze` immediately—**without needing external `SuperMUSCLE` or `SuperFastTree` binaries installed**.
+Use the six supplied replicate trees to run `supermre` and `superphylo analyze`.
+The example uses the SuperPhylo CLI and native commands. No alignment or tree search is needed.
 
 ## What Is Inside
 
 - `seqs.fa`: 20 synthetic protein sequences
 - `taxonomy.tsv`: 2-rank taxonomy (`phylum` and `class`: `Phylum_A`, `Phylum_B`, `Phylum_C`)
 - `truth.nwk`: Reference ground-truth tree
-- `trees/rep_0.nwk` .. `trees/rep_5.nwk`: 6 replicate ML trees with SH-like local supports, including an intentional rogue taxon (`T20`) and a deep false-confidence (`RED_SH`) split in `rep_0.nwk`
+- `trees/rep_0.nwk` .. `trees/rep_5.nwk`: 6 replicate ML trees with SH-like local supports, including an intentional rogue taxon (`T20`) and a deep split with high SH and low EBC (`RED_SH`) in `rep_0.nwk`
 
 ## Run the Demo
 

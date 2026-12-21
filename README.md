@@ -1,32 +1,20 @@
 # SuperPhylo
 
-SuperPhylo (`v1.0.0`) builds a consensus tree with SuperMRE and measures how often its splits recur across alignment replicates.
+SuperPhylo 1.0.0 builds a consensus tree from protein or nucleotide sequences
+and reports how often each split occurs across replicate trees. The default
+workflow generates 25 perturbed alignments with [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE),
+infers a tree for each with [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree)
+and combines the trees with SuperMRE.
 
-Compare single-tree support with ensemble branch consistency (EBC), inspect transfer distances and export iTOL annotations and Markdown reports.
+- `superphylo run` accepts unaligned FASTA (`-i`) or one alignment per replicate (`--msa`).
+  A full run writes `superphylo.nwk`, `summary.json` and `report.md`.
+- `superphylo analyze` compares compatible Newick trees and can export diagnostic tables and iTOL annotations.
+- `superphylo check` reports discovered programs and CPU and GPU readiness.
 
-## Key Features
-
-- **Native C++17 + OpenMP Kernels (`cpp/`)**:
-  - `bin/supermre` builds the consensus and writes optional per-edge statistics. [Projection and collapse rules](docs/DIAGNOSTICS.md) describe Phase-2 residual splits.
-  - `bin/superphylo-diag`: Depth-stratified EBC vs. SH traffic-light diagnostics, targeted **Perturbation-TBE** rogue-taxon attribution, multi-rank taxonomic clade F1 & shattered-clade anatomy (`CORE / SPLIT-OFF / INTERLEAVED`), reference-tree benchmarking, EBC support transfer, and `O(ncols)`-RAM streaming gap trimming.
-- **Python 3.9+ orchestration**
-  - 6-stage resumable pipeline (`qc -> msa -> trim -> tree -> supermre -> analyze`) with default `K = 25` stratified replicates, automatic protein/nucleotide model selection (`--model auto`), reversible Newick ID sanitization (`--sanitize-ids auto`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues, `/dev/shm` staging, EBC-preserving ML branch-length refitting (`--refit`), per-replicate log archiving, and automatic **iTOL v5** + `report.md` export.
-- **Clean Engine Separation**:
-  - The Python 3.9+ package uses the standard library. Consensus and convergence require `supermre`. Native transfer diagnostics require `superphylo-diag`. The Python fallback reports unavailable metrics. A full FASTA run also needs SuperMUSCLE and a tree engine. Reading `.zst` files requires the zstd CLI.
-
-## Pipeline Overview
-
-```text
-FASTA Input (or pre-built --msa)
-   │
-   ├─► 1. QC        : Alphabet detection, reversible Newick-ID sanitization, optional deduplication
-   ├─► 2. MSA       : SuperMUSCLE stratified perturbation ensemble (default K=25: none_0 + 4 perms × 6 seeds)
-   ├─► 3. Trim      : Native C++ two-pass O(ncols)-RAM streaming gap-column trimming (default gap90)
-   ├─► 4. Tree      : SuperFastTree (CUDA/CPU) or VeryFastTree multi-GPU/multi-worker ML inference
-   ├─► 5. SuperMRE  : Native C++17 SuperMRE (Proj20) consensus + optional EBC-preserving ML branch-length refit
-   └─► 6. Analyze   : Depth-stratified EBC vs. SH traffic lights, Perturbation-TBE rogues, multi-rank taxonomy,
-                      iTOL annotations and report.md
-```
+The Python 3.9+ CLI uses the standard library. The native commands `supermre`
+(consensus) and `superphylo-diag` (diagnostics and trimming) also run independently.
+Consensus and convergence require `supermre`. Transfer distances require `superphylo-diag`.
+Use the zstd CLI for `.zst` inputs.
 
 ## Quick Start
 
@@ -49,9 +37,10 @@ pip install -e .
 superphylo check
 ```
 
-### 2. Toy example with precomputed trees and native kernels
+### 2. Example using 20 taxa
 
-Verify `supermre` and `superphylo analyze` immediately on the bundled 20-taxon synthetic dataset ([`examples/toy_20seq/`](examples/toy_20seq/README.md)):
+The [example](examples/toy_20seq/README.md) uses six precomputed trees.
+It runs without an alignment or tree inference program.
 
 ```bash
 # Build SuperMRE (Proj20) consensus + per-edge table
@@ -73,42 +62,34 @@ cat /tmp/toy_demo_out/diagnostics/rogue_taxa.tsv
 ### 3. Common Workflows
 
 ```bash
-# End-to-end FASTA -> K=25 ensemble -> SuperMRE -> diagnostics & report.md
+# Preview the schedule without starting any programs or writing to out_dir
+superphylo run -i seqs.fa -o out_dir --dry-run
+
+# Run 25 replicates on two GPUs
 superphylo run -i seqs.fa -o out_dir --msa-mode super5 --alphabet auto --gpus 0,1
 
 # Request refitting on a binary consensus (K=25) with multi-rank taxonomy
-superphylo run -i seqs.fa -o out_dir --preset accurate --strict-binary --tax taxonomy.tsv --gpus 0,1
+superphylo run -i seqs.fa -o refit_dir --preset accurate --strict-binary --tax taxonomy.tsv --gpus 0,1
 
 # Start from existing MSAs
-superphylo run --msa msa_dir/ -o out_dir --gpus 0,1
+superphylo run --msa msa_dir/ -o from_msa --gpus 0,1
 
 # Standalone SuperMRE consensus (supports @trees.list and --strict-binary)
 ./bin/supermre consensus.nwk trees/*.nwk
 
-# Use --support-kind sh (the default) for an individual ML tree
+# Consensus labels contain ensemble branch consistency (EBC) values
 superphylo analyze --tree consensus.nwk --support-kind ebc --replicates trees/*.nwk --tax taxonomy.tsv -o analysis_out
 ```
 
 ## Documentation
 
-Full guides live in [`docs/`](docs/README.md):
-
-- [**Installation Guide**](docs/INSTALLATION.md) — `make` / `PORTABLE=1` / `CMake` / `Docker`, connecting `SuperMUSCLE` & `SuperFastTree`, environment variables
-- [**User Guide**](docs/USER_GUIDE.md) — `superphylo run` presets, multi-GPU scheduling, `--msa`, `--until` checkpoints, output layout
-- [Diagnostics and iTOL](docs/DIAGNOSTICS.md) covers depth tiers, support thresholds, transfer distance, taxonomy and convergence.
-- [**CLI Reference**](docs/CLI_REFERENCE.md) — Complete flag tables & output schemas for `superphylo`, `supermre`, and `superphylo-diag`
-- [**Troubleshooting & FAQ**](docs/TROUBLESHOOTING.md) — Missing binaries, `:start-end` ID sanitization, `/dev/shm` sizing, OOM tuning, portable builds
-- [**Architecture**](docs/ARCHITECTURE.md) — Internal pipeline and C++17 kernel design
-
-See [validation records](docs/VALIDATION.md) for the calibration cohort, timing scope and archive identifiers.
-
-## Ecosystem
-
-| Repository | Role |
-| :--- | :--- |
-| [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) | GPU/CPU stratified perturbation MSA engine (`super5 -perm -perturb -gpu`) |
-| [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) | GPU/CPU ultra-large ML tree inference (`-lg -gamma -double-precision -ext CUDA`) |
-| **SuperPhylo** *(this repo)* | End-to-end ensemble framework, native C++17 `SuperMRE`, diagnostics, taxonomy & iTOL reporting |
+- [Installation](docs/INSTALLATION.md) covers build targets and external program discovery.
+- [User guide](docs/USER_GUIDE.md) describes scheduling, checkpoints and output files.
+- [CLI reference](docs/CLI_REFERENCE.md) lists options, defaults and output fields.
+- [Diagnostics](docs/DIAGNOSTICS.md) defines split frequencies, transfer distance and collapse rules.
+- [Validation records](docs/VALIDATION.md) document the calibration cohort and timing conditions.
+- [Troubleshooting](docs/TROUBLESHOOTING.md) covers labels, memory and build problems.
+- [Architecture](docs/ARCHITECTURE.md) describes the six stages and native commands.
 
 ## Contributing & Changelog
 
