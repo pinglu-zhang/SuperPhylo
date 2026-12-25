@@ -10,11 +10,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List
 
-from .analysis.diagnostics import export_itol_annotations, run_diagnostics
+from .analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import _inspect_taxonomy_columns, evaluate_taxonomy_multi_rank
 from .analysis.topology import build_leaf_hash_map, inspect_tree
-from .config import RunConfig, parse_gpu_ids, stratified_replicates
+from .config import RunConfig, parse_gpu_ids, select_replicates, stratified_replicates
 from .consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
                         restore_leaf_ids, root_tree_on_outgroup)
 from .msa import msa_spec, run_msa_ensemble
@@ -118,7 +118,7 @@ def _run_settings(cfg, inputs, reps, *, dry_run):
         "tools": cfg.tools.as_dict(),
     }
     for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup",
-                "restore_duplicates", "outgroup", "tree_engine",
+                "restore_duplicates", "outgroup", "replicate_filter", "compact_work", "tree_engine",
                 "tree_model", "tree_gamma", "double_precision", "tree_ext", "gpus", "threads",
                 "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
                 "refit_branch_lengths", "keep_work", "force"):
@@ -129,7 +129,9 @@ def _run_settings(cfg, inputs, reps, *, dry_run):
 def _execution_plan(cfg, inputs, config):
     """Describe scheduled stages before checkpoint reuse or data-dependent decisions."""
     first = RUN_STAGES.index("trim") if cfg.msa_inputs else 0
-    stages = list(RUN_STAGES[first:RUN_STAGES.index(cfg.until) + 1])
+    shard_mode = cfg.replicate_filter is not None
+    eff_until = "tree" if (shard_mode and cfg.until in ("supermre", "analyze")) else cfg.until
+    stages = list(RUN_STAGES[first:RUN_STAGES.index(eff_until) + 1])
     if cfg.msa_inputs:
         config["replicates"] = [{"name": msa_stem(p), "msa": str(p)} for p in inputs]
         if cfg.max_gap_fraction == 1:
@@ -137,6 +139,7 @@ def _execution_plan(cfg, inputs, config):
     return {
         **config,
         "dry_run": True,
+        "shard_mode": shard_mode,
         "stages": stages,
         "filter_columns": "trim" in stages and cfg.max_gap_fraction < 1,
         "refit_if_binary": "supermre" in stages and cfg.refit_branch_lengths,
@@ -365,6 +368,16 @@ def _analyze(cfg, tree_files, working_final, working_single, mapping, summary):
                                               n_leaves=n_rep_leaves, support_kind="sh")
         if single_itol:
             summary["itol_single_tree"] = single_itol
+        nhx_exports: Dict[str, str] = {}
+        cons_nhx = export_nhx_tree(out / "superphylo.nwk", cons_dir, out / "nhx" / "superphylo.nhx")
+        if cons_nhx is not None:
+            nhx_exports["consensus"] = str(cons_nhx)
+        if summary.get("single_tree"):
+            single_nhx = export_nhx_tree(Path(summary["single_tree"]), single_dir, out / "nhx" / "single_tree.nhx")
+            if single_nhx is not None:
+                nhx_exports["single_tree"] = str(single_nhx)
+        if nhx_exports:
+            summary["nhx"] = nhx_exports
     if cfg.taxonomy_path:
         tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
         summary["taxonomy"] = evaluate_taxonomy_multi_rank(
@@ -383,23 +396,29 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         raise ValueError(", ".join(cfg.tools.errors.values()))
     if cfg.tree_engine not in {"superfasttree", "veryfasttree"}:
         raise ValueError("Use superfasttree or veryfasttree as the tree engine")
+    shard_mode = cfg.replicate_filter is not None
     if cfg.msa_inputs is not None:
         if cfg.until in ("qc", "align"):
             raise ValueError(f"--msa skips QC and alignment. Cannot use --until {cfg.until}.")
         if cfg.dedup or cfg.sanitize_ids != "auto":
             raise ValueError("--dedup and --sanitize-ids require unaligned FASTA input")
         inputs = _resolve_msa_inputs(cfg.msa_inputs)
+        if shard_mode:
+            inputs = select_replicates(inputs, cfg.replicate_filter, msa_stem)
         reps = []
     else:
         if not cfg.input_fasta or cfg.replicates < 1:
             raise ValueError("Provide input FASTA and a positive replicate count")
         inputs = [cfg.input_fasta]
         reps = stratified_replicates(cfg.replicates)
+        if shard_mode:
+            reps = select_replicates(reps, cfg.replicate_filter, lambda r: r.name)
+    effective_until = "tree" if (shard_mode and cfg.until in ("supermre", "analyze")) else cfg.until
     if not 0 <= cfg.max_gap_fraction <= 1:
         raise ValueError("--max-gap must be in [0, 1]")
     if cfg.until not in RUN_STAGES:
         raise ValueError(f"Unknown stopping stage: {cfg.until}")
-    if cfg.until in ("tree", "supermre", "analyze"):
+    if effective_until in ("tree", "supermre", "analyze"):
         if cfg.alphabet != "auto":
             build_model_flags(cfg.tree_model, cfg.alphabet)
         if cfg.tree_engine == "veryfasttree" and cfg.tree_ext.upper() == "CUDA":
@@ -410,8 +429,8 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         if directory.exists() and not directory.is_dir():
             raise ValueError(f"Expected an output directory: {directory}")
     archive_paths = []
-    if cfg.force:
-        archive_paths = [out / name for name in ("diagnostics", "itol", "taxonomy", "report.md",
+    if cfg.force and not shard_mode:
+        archive_paths = [out / name for name in ("diagnostics", "itol", "nhx", "taxonomy", "report.md",
                                                  "summary.json", "single_tree.nwk")]
     targets = {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "single_tree.nwk",
                                              "report.md", "work/run_config.json")}
@@ -429,13 +448,27 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         return _execution_plan(cfg, inputs, config)
 
     work.mkdir(parents=True, exist_ok=True)
-    _prepare_run(cfg, inputs, config, archive_paths)
+    if shard_mode:
+        selected_names = [msa_stem(p) for p in inputs] if cfg.msa_inputs else [r.name for r in reps]
+        log_progress(
+            f"Shard mode (--replicate {cfg.replicate_filter}): running {len(selected_names)} replicate(s) "
+            f"[{', '.join(selected_names[:5])}{'...' if len(selected_names) > 5 else ''}] up to stage '{effective_until}'",
+            quiet=cfg.quiet,
+        )
+    else:
+        _prepare_run(cfg, inputs, config, archive_paths)
     summary = {"n_replicates": config["n_replicates"]}
+    if shard_mode:
+        summary["mode"] = "shard"
+        summary["replicate_filter"] = cfg.replicate_filter
+        summary["selected_replicates"] = [msa_stem(p) for p in inputs] if cfg.msa_inputs else [r.name for r in reps]
+        summary["until"] = effective_until
     mapping = {}
     cached_trees = {}
 
     def finish() -> Dict:
-        write_json_atomic(out / "summary.json", summary)
+        if not shard_mode:
+            write_json_atomic(out / "summary.json", summary)
         return summary
 
     if cfg.msa_inputs:
@@ -466,23 +499,45 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         if dropped:
             log_progress(f"--dedup removed {dropped} duplicate sequences. The tree will contain "
                          f"{count} representative leaves. See {qc['dedup_map_tsv']}.", quiet=cfg.quiet)
+        if qc.get("n_trailing_stops_stripped", 0):
+            log_progress(
+                f"Stripped trailing stop codons ('*') from {qc['n_trailing_stops_stripped']} protein sequence(s).",
+                quiet=cfg.quiet,
+            )
+        if qc.get("n_internal_stops", 0):
+            log_warning(
+                f"Detected internal stop codons ('*') in {qc['n_internal_stops']} sequence(s) "
+                "(possible pseudogenes, frameshifts, or translation table mismatch).",
+                quiet=cfg.quiet,
+            )
         if qc["id_map_tsv"]:
             with Path(qc["id_map_tsv"]).open(encoding="utf-8") as f:
                 next(f)
                 mapping = dict(line.rstrip("\r\n").split("\t", 1) for line in f)
-        if cfg.until == "qc":
+        if effective_until == "qc":
             return finish()
-        if cfg.until not in ("align", "trim"):
+        if effective_until not in ("align", "trim"):
             build_model_flags(cfg.tree_model, alphabet)
         log_progress(f"[2/6 MSA] Checking {len(reps)} replicates", quiet=cfg.quiet)
         trimmed, cached_trees = _align_and_trim(cfg, reps, qc, work)
         from_trim = True
-        if cfg.until == "align":
+        if effective_until == "align":
             summary["msa_files"] = [str(p) for p in trimmed]
             return finish()
 
     summary["trimmed_files"] = [str(p) for p in trimmed]
-    if cfg.until == "trim":
+    trim_warnings = []
+    for tpath in trimmed:
+        tdone = read_json(tpath.with_name(f"{tpath.stem}.trim.done.json"))
+        if tdone.get("n_all_gap_seqs", 0) > 0:
+            trim_warnings.append({
+                "replicate": tpath.stem,
+                "n_all_gap_seqs": tdone["n_all_gap_seqs"],
+                "all_gap_ids": [mapping.get(x, x) for x in tdone.get("all_gap_ids", [])],
+            })
+    if trim_warnings:
+        summary["trim_warnings"] = trim_warnings
+    if effective_until == "trim":
         return finish()
 
     log_progress(f"[4/6 Tree] Checking {summary['n_replicates']} trees ({cfg.tree_engine})", quiet=cfg.quiet)
@@ -492,11 +547,25 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         cached_trees.update((p.stem, p) for p in tree_files)
         tree_files = [cached_trees[r.name] for r in reps]
     summary["tree_files"] = [str(p) for p in tree_files]
-    if cfg.until == "tree":
+    if effective_until == "tree":
         return finish()
 
     log_progress("[5/6 SuperMRE] Checking consensus and branch lengths", quiet=cfg.quiet)
     working_final, parent = _consensus(cfg, tree_files, trimmed, alphabet, work, summary)
+    if cfg.compact_work and cfg.msa_inputs is None:
+        removed_trimmed = 0
+        trim_dir = work / "msa" / "trimmed"
+        if trim_dir.is_dir():
+            for p in sorted(trim_dir.glob("*.afa")):
+                if cfg.refit_branch_lengths and p.name == "none_0.afa":
+                    continue
+                p.unlink(missing_ok=True)
+                removed_trimmed += 1
+        if removed_trimmed:
+            log_progress(
+                f"Compacted work/msa/trimmed/ (removed {removed_trimmed} intermediate alignments; checkpoints preserved)",
+                quiet=cfg.quiet,
+            )
     working_outgroup = (_resolve_working_outgroup(cfg.outgroup, mapping, summary.get("qc"))
                         if cfg.outgroup else None)
     if working_outgroup:
@@ -559,7 +628,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         sources.append(file_record(cfg.taxonomy_path))
     engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
     spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
-                      report_schema=3, outgroup=cfg.outgroup,
+                      report_schema=4, outgroup=cfg.outgroup,
                       restore_duplicates=cfg.restore_duplicates,
                       refit=summary.get("refit", {}).get("status"), leaf_set=summary["leaf_set"])
     done = work / "analyze.done.json"
@@ -570,7 +639,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
 
     def analysis_outputs():
         files = list(outputs)
-        for folder in ("diagnostics", "itol", "taxonomy"):
+        for folder in ("diagnostics", "itol", "nhx", "taxonomy"):
             files.extend(sorted(p for p in (out / folder).rglob("*") if p.is_file()))
         return files
 

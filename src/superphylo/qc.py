@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 from collections import Counter
 import statistics
 from pathlib import Path
@@ -79,10 +81,19 @@ def run_input_qc(
     sequence_hashes = set()
     digest = hashlib.sha256()
     has_residue = False
+    trailing_stars = 0
+    internal_stars = 0
+    n_trailing_stop_seqs = 0
+    n_internal_stop_seqs = 0
 
     def finish_record() -> None:
+        nonlocal n_trailing_stop_seqs, n_internal_stop_seqs
         if not has_residue:
             raise ValueError(f"Empty or all-gap sequence for ID {seq_id} in {fasta_path}")
+        if trailing_stars > 0:
+            n_trailing_stop_seqs += 1
+        if internal_stars > 0:
+            n_internal_stop_seqs += 1
         lengths.append(cur_len)
         sequence_hashes.add(digest.digest())
 
@@ -107,6 +118,8 @@ def run_input_qc(
                 seq_id = s[1:].split()[0]
                 digest = hashlib.sha256()
                 has_residue = False
+                trailing_stars = 0
+                internal_stars = 0
                 if seq_id in seen_ids:
                     dup_ids.append(seq_id)
                 seen_ids.add(seq_id)
@@ -118,11 +131,30 @@ def run_input_qc(
                 if not in_seq:
                     raise ValueError(f"Sequence data before FASTA header in {fasta_path}")
                 s = "".join(s.split())
-                has_residue |= bool(s.strip("-."))
-                digest.update(s.upper().encode("utf-8"))
-                cur_len += len(s)
-                if alphabet == "auto":
-                    counts.update(s.upper())
+                if "*" not in s and trailing_stars == 0:
+                    has_residue |= bool(s.strip("-."))
+                    upper = s.upper()
+                    digest.update(upper.encode("utf-8"))
+                    cur_len += len(upper)
+                    if alphabet == "auto":
+                        counts.update(upper)
+                else:
+                    stripped_end = s.rstrip("*")
+                    end_stars = len(s) - len(stripped_end)
+                    if stripped_end:
+                        if trailing_stars:
+                            internal_stars += trailing_stars
+                            digest.update(b"*" * trailing_stars)
+                            cur_len += trailing_stars
+                            trailing_stars = 0
+                        internal_stars += stripped_end.count("*")
+                        has_residue |= bool(stripped_end.strip("-.*"))
+                        upper = stripped_end.upper()
+                        digest.update(upper.encode("utf-8"))
+                        cur_len += len(upper)
+                        if alphabet == "auto":
+                            counts.update(upper)
+                    trailing_stars += end_stars
     if in_seq:
         finish_record()
 
@@ -135,12 +167,14 @@ def run_input_qc(
     if unsafe_ids and sanitize_ids == "never":
         raise ValueError("Unsafe Newick IDs in FASTA. Use --sanitize-ids auto or always.")
 
+    resolved_alphabet = infer_alphabet(counts) if alphabet == "auto" else alphabet
+    strip_trailing_stops = resolved_alphabet == "protein" and n_trailing_stop_seqs > 0
     is_compressed = fasta_path.suffix.lower() in (".gz", ".zst")
     do_sanitize = (
         sanitize_ids == "always"
         or (sanitize_ids == "auto" and unsafe_ids > 0)
     )
-    need_rewrite = is_compressed or do_sanitize or dedup
+    need_rewrite = is_compressed or do_sanitize or dedup or strip_trailing_stops
 
     effective_fasta = fasta_path
     n_dedup_dropped = 0
@@ -148,7 +182,8 @@ def run_input_qc(
     wrote_dedup_map = False
 
     if need_rewrite:
-        tmp_fa = clean_fa.with_suffix(".fa.tmp")
+        tmp_suffix = f".tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_fa = clean_fa.with_suffix(".fa" + tmp_suffix)
         id_rows: List[Tuple[str, str]] = []
         dedup_rows: List[Tuple[str, str]] = []
         seen_seq_hash: Dict[str, str] = {}
@@ -157,6 +192,8 @@ def run_input_qc(
         def emit_record(raw_id: str, seq_chunks: List[str], fout) -> None:
             nonlocal rec_idx, n_dedup_dropped
             seq_str = "".join(seq_chunks)
+            if strip_trailing_stops:
+                seq_str = seq_str.rstrip("*")
             seq_norm = seq_str.upper()
             if dedup:
                 h = hashlib.sha256(seq_norm.encode("utf-8")).hexdigest()
@@ -195,7 +232,7 @@ def run_input_qc(
         tmp_fa.replace(clean_fa)
 
         if do_sanitize:
-            tmp_map = id_map_tsv.with_suffix(".tsv.tmp")
+            tmp_map = id_map_tsv.with_suffix(".tsv" + tmp_suffix)
             with tmp_map.open("w", encoding="utf-8") as fm:
                 fm.write("clean_id\torig_id\n")
                 for cid, oid in id_rows:
@@ -204,7 +241,7 @@ def run_input_qc(
             wrote_id_map = True
 
         if dedup:
-            tmp_dm = dedup_map_tsv.with_suffix(".tsv.tmp")
+            tmp_dm = dedup_map_tsv.with_suffix(".tsv" + tmp_suffix)
             with tmp_dm.open("w", encoding="utf-8") as fd:
                 fd.write("representative_id\tmember_orig_id\n")
                 for rep, mem in dedup_rows:
@@ -226,7 +263,9 @@ def run_input_qc(
         "dedup_enabled": bool(dedup),
         "n_dedup_dropped": n_dedup_dropped,
         "dedup_map_tsv": str(dedup_map_tsv) if wrote_dedup_map else None,
-        "alphabet": infer_alphabet(counts) if alphabet == "auto" else alphabet,
+        "n_trailing_stops_stripped": n_trailing_stop_seqs if strip_trailing_stops else 0,
+        "n_internal_stops": n_internal_stop_seqs,
+        "alphabet": resolved_alphabet,
         "min_len": min(lengths),
         "median_len": statistics.median(lengths),
         "mean_len": round(statistics.mean(lengths), 2),

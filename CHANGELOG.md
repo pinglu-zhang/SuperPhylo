@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added SLURM/cgroup CPU quota detection (`sched_getaffinity` and `SLURM_CPUS_PER_TASK`), cross-node replicate sharding (`--replicate`), `--compact-work` trimmed-MSA cleanup, PID-unique atomic temp files, offline NHX annotated tree export (`nhx/*.nhx`), protein trailing stop-codon (`*`) stripping with internal-stop warnings, post-trim all-gap fragment warnings, and `CITATION.cff`.
 - `--device auto` now automatically enables CUDA for `SuperMUSCLE` as well as `SuperFastTree` when visible NVIDIA GPUs and CUDA builds are present, logging per-stage device assignments (`msa=...`, `tree=...`).
 - `supermre` adds `-o`/`--out`, positional overwrite protection against wildcard mistakes (`supermre *.nwk`), `--binary-out`, and root-invariant median replicate branch lengths (`--no-branch-lengths` to omit).
 - `superphylo run --refit` (and `--preset accurate`) now supports `Proj20` multifurcating consensus trees by fitting ML branch lengths on the pre-collapse binary MRE tree and contracting the exact collapsed edges back while preserving EBC supports.

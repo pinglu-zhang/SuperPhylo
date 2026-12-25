@@ -66,7 +66,7 @@ def run_msa_ensemble(
         if gpu_pool is not None:
             gpu_id = gpu_pool.get()
         try:
-            tmp_afa = out_dir / f"{rep.name}.afa.tmp"
+            tmp_afa = out_dir / f"{rep.name}.afa.tmp.{os.getpid()}.{threading.get_ident()}"
             tmp_afa.unlink(missing_ok=True)
             cmd = [
                 str(binary),

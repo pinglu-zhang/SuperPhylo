@@ -32,6 +32,7 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--dry-run` | off | Validate options and input paths, print the execution plan to stdout and exit without writing files or launching programs |
 | `--preset <name>` | `balanced` | `fast` (`K=9`), `balanced` (`K=25`), `accurate` (`K=25` + `--refit`) |
 | `-k`, `--replicates N` | preset | Positive FASTA replicate count |
+| `--replicate <spec>` | none | Shard mode for HPC/SLURM arrays: run only selected 0-based index, range (`0-4`), or name up to `tree` stage without touching global `summary.json` |
 | `--msa-mode` | `super5` | `super5` or `align`. Only Super5 accepts explicit alphabet flags |
 | `--alphabet` | `auto` | `auto`, `nucleotide` or `protein` for QC and model selection |
 | `--until <stage>` | `analyze` | Stop after stage: `qc`, `align`, `trim`, `tree`, `supermre`, `analyze` |
@@ -53,6 +54,7 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--collapse-proj <float>` | `0.20` | `SuperMRE` projection support cutoff for collapse (`[0, 1]`) |
 | `--collapse-exact <int>` | `1` | Max exact replicate count eligible for `SuperMRE` collapse |
 | `--keep-work` | off | Retain uncompressed intermediate raw MSAs |
+| `--compact-work` | off | Remove intermediate trimmed MSAs after consensus/refit completes (keeps checkpoints; mutually exclusive with `--keep-work`) |
 | `--force` | off | Ignore completed checkpoints and rerun from scratch |
 | `-q`, `--quiet` | off | Suppress stage progress logs on `stderr` |
 

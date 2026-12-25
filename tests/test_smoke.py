@@ -21,12 +21,13 @@ from unittest.mock import patch
 
 from superphylo import __version__
 from superphylo.analysis.benchmark import evaluate_against_reference
-from superphylo.analysis.diagnostics import export_itol_annotations, run_diagnostics
+from superphylo.analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
 from superphylo.analysis.taxonomy import evaluate_monophyly, evaluate_taxonomy_multi_rank
 from superphylo.analysis.report import generate_markdown_report
 from superphylo.analysis.topology import build_leaf_hash_map, inspect_tree, normalized_rf
 from superphylo.cli import _detect_environment, build_parser, main as cli_main
-from superphylo.config import REPO_ROOT, RunConfig, ToolPaths, parse_gpu_ids, stratified_replicates
+from superphylo.config import (REPO_ROOT, RunConfig, ToolPaths, available_cpu_count,
+                               parse_gpu_ids, select_replicates, stratified_replicates)
 from superphylo.consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
                                     restore_leaf_ids, root_tree_on_outgroup, transfer_supports)
 from superphylo.msa import run_msa_ensemble
@@ -1108,7 +1109,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                     "docs/DIAGNOSTICS.md", "docs/ARCHITECTURE.md", "docs/TROUBLESHOOTING.md",
                     "examples/toy_20seq/seqs.fa", "examples/toy_20seq/taxonomy.tsv",
                     "examples/toy_20seq/truth.nwk", "examples/toy_20seq/README.md",
-                    "docs/README.md", "cpp/checked_io.h", "tests/verify_release.sh", "LICENSE"):
+                    "docs/README.md", "cpp/checked_io.h", "tests/verify_release.sh", "LICENSE", "CITATION.cff"):
             self.assertTrue((REPO_ROOT / rel).is_file(), rel)
         for rel in ("pyproject.toml", "CMakeLists.txt", "README.md", "CHANGELOG.md"):
             self.assertIn(__version__, (REPO_ROOT / rel).read_text(encoding="utf-8"))
@@ -1313,11 +1314,13 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 run_msa_ensemble(fa, root / "out_auto/msa", reps, cfg)
             self.assertIn(" -gpu", call_log.read_text(encoding="utf-8"))
 
-            # Worker thread division avoids oversubscription when -t is omitted
-            with patch("os.cpu_count", return_value=16):
+            # Worker thread division avoids oversubscription when -t is omitted (including SLURM cgroups)
+            with patch("superphylo.cli.available_cpu_count", return_value=16):
                 plan = self._dry_run("-i", fa, "-o", root / "unused", "--device", "cpu", "--workers", 4)
             self.assertEqual(plan["threads"], 4)
             self.assertEqual(plan["worker_threads_total"], 16)
+            with patch.dict(os.environ, {"SLURM_CPUS_PER_TASK": "6"}):
+                self.assertLessEqual(available_cpu_count(), 6)
 
     def test_msa_preflight_heartbeat_report_lca_and_analyze_ebc_warning(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1380,6 +1383,114 @@ class SuperPhyloTestSuite(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("LCA Leaf Pair", rep_md)
             self.assertIn("`LeafA` \\| `LeafB`", rep_md)
+
+    def test_stop_codons_all_gap_trim_and_offline_nhx_export(self) -> None:
+        diag = ToolPaths.discover().superphylo_diag
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Protein trailing '*' stripped & internal '*' counted
+            fa = root / "orfs.fa"
+            fa.write_text(
+                ">P1\nMKTLLV*\n>P2\nMKTLVV*\n>P3\nMK*LMV*\n>P4\nMKKLMV\n>P5\nMKTLLV\n",
+                encoding="utf-8",
+            )
+            qc = run_input_qc(fa, root / "qc", dedup=True)
+            self.assertEqual(qc["alphabet"], "protein")
+            self.assertEqual(qc["n_trailing_stops_stripped"], 3)
+            self.assertEqual(qc["n_internal_stops"], 1)
+            # P1 ('MKTLLV*') stripped matches P5 ('MKTLLV') under --dedup!
+            self.assertEqual(qc["n_dedup_dropped"], 1)
+            cleaned = Path(qc["effective_fasta"]).read_text(encoding="utf-8")
+            self.assertNotIn("MKTLLV*", cleaned)
+            self.assertIn("MK*LMV\n", cleaned)
+
+            # 2. All-gap fragment detection in both Python and C++ trimmers
+            msa = root / "frag.afa"
+            msa.write_text(
+                ">S1\nAAAA----\n>S2\nAAAG----\n>S3\nAAAC----\n>S4\nAAAT----\n>FRAG\n----ACGT\n",
+                encoding="utf-8",
+            )
+            for binary in ([None, diag] if diag else [None]):
+                out_t = root / f"trim_{'cpp' if binary else 'py'}.afa"
+                st = trim_alignment_gap(msa, out_t, max_gap_fraction=0.50, diag_bin=binary)
+                self.assertEqual(st["kept_cols"], 4)
+                self.assertEqual(st["n_all_gap_seqs"], 1)
+                self.assertEqual(st["all_gap_ids"], ["FRAG"])
+
+            # 3. Offline NHX tree export attaches [&&NHX:...] attributes onto target tree
+            t = root / "target.nwk"
+            t.write_text("((A:0.1,B:0.2)0.99:0.3,(C:0.1,D:0.2)0.95:0.4,E:0.5);\n", encoding="utf-8")
+            r1 = root / "r1.nwk"
+            r1.write_text("((A:0.1,C:0.2)0.99:0.3,(B:0.1,D:0.2)0.95:0.4,E:0.5);\n", encoding="utf-8")
+            d_out = root / "diag"
+            run_diagnostics(t, [t, r1], out_dir=d_out, support_kind="sh", diag_bin=diag)
+            nhx_p = export_nhx_tree(t, d_out, root / "annotated.nhx")
+            self.assertIsNotNone(nhx_p)
+            nhx_txt = nhx_p.read_text(encoding="utf-8")
+            self.assertIn("[&&NHX:", nhx_txt)
+            self.assertIn("ebc=", nhx_txt)
+            self.assertIn("light=", nhx_txt)
+            self.assertAlmostEqual(normalized_rf(t, nhx_p), 0.0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX engine stubs")
+    def test_replicate_sharding_and_compact_work(self) -> None:
+        tools = ToolPaths.discover()
+        if not tools.supermre or not tools.superphylo_diag:
+            self.skipTest("Build the native consensus and diagnostic tools first")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fa, out = root / "seqs.fa", root / "shared_out"
+            fa.write_text(">A\nMKTLLV\n>B\nMKTLVV\n>C\nMKTLMV\n>D\nMKKLMV\n", encoding="utf-8")
+            calls = root / "calls"
+            tools.supermuscle = root / "msa"
+            tools.superfasttree = root / "sft"
+            tools.supermuscle.write_text(
+                "#!/bin/sh\ncase $1 in --version|-h) echo 'SuperMUSCLE 1.0.0 CPU_ONLY'; exit 0;; esac\n"
+                f"echo msa >> '{calls}'\ncp \"$2\" \"$4\"\n"
+            )
+            tools.superfasttree.write_text(
+                "#!/bin/sh\ncase $1 in --version) echo 'SuperFastTree 1.0.0'; exit 0;; esac\n"
+                f"echo tree >> '{calls}'\n"
+                "while [ \"$1\" != '-out' ]; do shift; done\n"
+                "echo '((A:0.1,B:0.1)0.98:0.2,C:0.1,D:0.1);' > \"$2\"\n"
+            )
+            for p in (tools.supermuscle, tools.superfasttree):
+                p.chmod(0o755)
+
+            # Verify select_replicates validation
+            reps = stratified_replicates(3)
+            self.assertEqual([r.name for r in select_replicates(reps, "0,2", lambda r: r.name)],
+                             ["none_0", "none_2"])
+            self.assertEqual([r.name for r in select_replicates(reps, "0-1", lambda r: r.name)],
+                             ["none_0", "none_1"])
+            with self.assertRaises(ValueError):
+                select_replicates(reps, "99", lambda r: r.name)
+
+            # Run 3 independent SLURM-array-style shards into the same output directory
+            for idx in ("0", "1", "none_2"):
+                shard_cfg = RunConfig(input_fasta=fa, output_dir=out, tools=tools,
+                                      replicates=3, replicate_filter=idx, threads=1, quiet=True)
+                shard_res = run_pipeline(shard_cfg)
+                self.assertEqual(shard_res["mode"], "shard")
+                self.assertEqual(len(shard_res["tree_files"]), 1)
+            self.assertFalse((out / "summary.json").exists())
+            self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
+            self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
+
+            # Final merge run reuses all 3 cached shards + compacts trimmed MSAs + exports NHX
+            merge_cfg = RunConfig(input_fasta=fa, output_dir=out, tools=tools,
+                                  replicates=3, compact_work=True, threads=1, quiet=True)
+            merged = run_pipeline(merge_cfg)
+            self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
+            self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
+            self.assertFalse(list((out / "work/msa/trimmed").glob("*.afa")))
+            self.assertTrue((out / "nhx/superphylo.nhx").is_file())
+            self.assertTrue((out / "nhx/single_tree.nhx").is_file())
+            self.assertIn("consensus", merged["nhx"])
+            # Subsequent resume after --compact-work still hits 100% cache!
+            run_pipeline(merge_cfg)
+            self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
+            self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
 
 
 if __name__ == "__main__":

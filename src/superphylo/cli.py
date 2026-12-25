@@ -16,11 +16,11 @@ from typing import Dict, List, Optional
 from . import __version__
 from .analysis.benchmark import evaluate_against_reference
 from .analysis.convergence import convergence_curve
-from .analysis.diagnostics import export_itol_annotations, run_diagnostics
+from .analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
 from .analysis.topology import inspect_tree
-from .config import PRESETS, RunConfig, ToolPaths, parse_gpu_ids
+from .config import PRESETS, RunConfig, ToolPaths, available_cpu_count, parse_gpu_ids
 from .pipeline import RUN_STAGES, run_pipeline
 from .runner import log_progress, log_warning, write_json_atomic
 
@@ -82,7 +82,7 @@ def _detect_environment(engine: str = "superfasttree") -> Dict:
         "tools": tdict,
         "install_hints": hints,
         "hardware": {
-            "cpu_threads": os.cpu_count() or 1,
+            "cpu_threads": available_cpu_count(),
             "gpu_count": len(gpus),
             "gpus": gpus,
         },
@@ -126,6 +126,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--alphabet", choices=["auto", "protein", "nucleotide"], default="auto",
                        help="QC and tree alphabet. Only super5 accepts an explicit alignment alphabet.")
     p_run.add_argument("-k", "--replicates", type=int, default=None, help="Override perturbation replicate count")
+    p_run.add_argument(
+        "--replicate",
+        type=str,
+        default=None,
+        help="Shard mode (e.g. SLURM job array): run only the selected 0-based index, range (0-4), or replicate name up to tree inference",
+    )
     p_run.add_argument(
         "--until",
         choices=RUN_STAGES,
@@ -179,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max exact replicate count eligible for SuperMRE collapse (default: 1)",
     )
     p_run.add_argument("--keep-work", action="store_true", help="Keep uncompressed intermediate raw MSAs")
+    p_run.add_argument(
+        "--compact-work",
+        action="store_true",
+        help="Remove intermediate trimmed MSAs after consensus/refit completes (keeps checkpoints and trees)",
+    )
     p_run.add_argument("--dry-run", action="store_true",
                        help="Print the JSON plan without writing files or running external tools")
     p_run.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
@@ -335,6 +346,9 @@ def _dispatch(args: argparse.Namespace) -> int:
                 )
                 if itol_files:
                     result["itol"] = itol_files
+                nhx_path = export_nhx_tree(args.tree, diag_out, out_dir / "nhx" / "annotated.nhx")
+                if nhx_path is not None:
+                    result["nhx"] = str(nhx_path)
             if args.convergence:
                 conv_work = (out_dir / "work_convergence") if out_dir is not None else Path("work_convergence")
                 conv_tsv = (out_dir / "convergence.tsv") if out_dir is not None else None
@@ -390,7 +404,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         replicates = args.replicates if args.replicates is not None else preset["replicates"]
         refit = args.refit or preset["refit_branch_lengths"]
         n_workers = len(parse_gpu_ids(args.gpus)) or max(1, args.workers)
-        threads = args.threads if args.threads is not None else max(1, min(16, (os.cpu_count() or 1) // n_workers))
+        threads = args.threads if args.threads is not None else max(1, min(16, available_cpu_count() // n_workers))
         outgroup = ([tok.strip() for tok in args.outgroup.split(",")]
                     if args.outgroup is not None else None)
         cfg = RunConfig(
@@ -398,6 +412,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             msa_inputs=args.msa,
             output_dir=args.output,
             replicates=replicates,
+            replicate_filter=args.replicate,
             until=args.until,
             max_gap_fraction=args.max_gap,
             sanitize_ids=args.sanitize_ids,
@@ -418,6 +433,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             collapse_proj=args.collapse_proj,
             refit_branch_lengths=refit,
             taxonomy_path=args.tax,
+            compact_work=args.compact_work,
             keep_work=args.keep_work,
             force=args.force,
             quiet=args.quiet,

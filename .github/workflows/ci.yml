@@ -63,7 +63,7 @@ jobs:
 
       - name: End-to-end smoke demo on examples/toy_20seq
         run: |
-          ./bin/supermre /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
+          ./bin/supermre -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
           superphylo analyze \
             --tree examples/toy_20seq/trees/rep_0.nwk \
             --replicates examples/toy_20seq/trees/rep_*.nwk \
@@ -74,6 +74,7 @@ jobs:
           test -s /tmp/toy_demo_out/report.md
           test -s /tmp/toy_demo_out/summary.json
           test -s /tmp/toy_demo_out/itol/itol_traffic_light.txt
+          test -s /tmp/toy_demo_out/nhx/annotated.nhx
           test -s /tmp/toy_demo_out/convergence.tsv
 
       - name: Upload native binaries

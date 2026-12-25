@@ -1,5 +1,8 @@
 # SuperPhylo
 
+[![CI](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml/badge.svg)](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 SuperPhylo 1.0.0 builds a consensus tree from protein or nucleotide sequences
 and reports how often each split occurs across replicate trees. The default
 workflow generates 25 perturbed alignments with [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE),
@@ -44,7 +47,7 @@ It runs without an alignment or tree inference program.
 
 ```bash
 # Build SuperMRE (Proj20) consensus + per-edge table
-./bin/supermre --edge-table /tmp/toy_edges.tsv /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
+./bin/supermre --edge-table /tmp/toy_edges.tsv -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
 
 # Run diagnostics, rogue-taxon detection, multi-rank taxonomy, benchmark, convergence & iTOL export
 superphylo analyze \
@@ -68,14 +71,18 @@ superphylo run -i seqs.fa -o out_dir --dry-run
 # Run 25 replicates on two GPUs
 superphylo run -i seqs.fa -o out_dir --msa-mode super5 --alphabet auto --gpus 0,1
 
-# Request refitting on a binary consensus (K=25) with multi-rank taxonomy
-superphylo run -i seqs.fa -o refit_dir --preset accurate --strict-binary --tax taxonomy.tsv --gpus 0,1
+# Run 25 replicates with ML branch-length refitting (preserves Proj20 collapse) and taxonomy
+superphylo run -i seqs.fa -o refit_dir --preset accurate --tax taxonomy.tsv --gpus 0,1
 
 # Start from existing MSAs
 superphylo run --msa msa_dir/ -o from_msa --gpus 0,1
 
-# Standalone SuperMRE consensus (supports @trees.list and --strict-binary)
-./bin/supermre consensus.nwk trees/*.nwk
+# Shard replicates across a SLURM job array (#SBATCH --array=0-24), then merge
+superphylo run -i seqs.fa -o shared_out --replicate "$SLURM_ARRAY_TASK_ID" --gpus 0
+superphylo run -i seqs.fa -o shared_out
+
+# Standalone SuperMRE consensus (supports -o, @trees.list and --strict-binary)
+./bin/supermre -o consensus.nwk trees/*.nwk
 
 # Consensus labels contain ensemble branch consistency (EBC) values
 superphylo analyze --tree consensus.nwk --support-kind ebc --replicates trees/*.nwk --tax taxonomy.tsv -o analysis_out

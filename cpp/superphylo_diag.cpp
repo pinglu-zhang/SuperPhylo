@@ -1425,23 +1425,46 @@ static int cmd_trim(int argc, char **argv) {
         }
     }
 
-    // Pass 2: stream filtered columns directly to output
+    // Pass 2: stream filtered columns directly to output and count post-trim residue coverage
     ifstream f2(in_path, ios::binary);
     if (!f2) throw runtime_error("Cannot reopen " + in_path);
     ofstream fout(out_path, ios::binary);
     if (!fout) throw runtime_error("Failed to open trimmed output MSA: " + out_path);
     string seq_buf;
     seq_buf.reserve(kept_cols + 1);
+    string cur_id;
+    size_t cur_non_gap = 0;
+    size_t n_all_gap_seqs = 0;
+    size_t n_low_cov_seqs = 0;
+    vector<string> all_gap_ids;
     bool in_rec = false;
     col_pos = 0;
+
+    auto finish_rec_p2 = [&]() {
+        if (kept_cols > 0) {
+            if (cur_non_gap == 0) {
+                ++n_all_gap_seqs;
+                if (all_gap_ids.size() < 20) all_gap_ids.push_back(cur_id);
+            } else if ((double)cur_non_gap * 20.0 < (double)kept_cols) {
+                ++n_low_cov_seqs;
+            }
+        }
+        seq_buf.push_back('\n');
+        fout.write(seq_buf.data(), (streamsize)seq_buf.size());
+        seq_buf.clear();
+        cur_non_gap = 0;
+    };
+
     while (getline(f2, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] == '>') {
-            if (in_rec) {
-                seq_buf.push_back('\n');
-                fout.write(seq_buf.data(), (streamsize)seq_buf.size());
-                seq_buf.clear();
+            if (in_rec) finish_rec_p2();
+            size_t id_start = line.find_first_not_of(" \t", 1);
+            if (id_start == string::npos) cur_id.clear();
+            else {
+                size_t id_end = line.find_first_of(" \t", id_start);
+                cur_id = (id_end == string::npos) ? line.substr(id_start) : line.substr(id_start, id_end - id_start);
             }
             fout.write(line.data(), (streamsize)line.size());
             fout.put('\n');
@@ -1450,21 +1473,30 @@ static int cmd_trim(int argc, char **argv) {
         } else {
             for (char c : line) {
                 if (c == ' ' || c == '\t') continue;
-                if (col_pos < ncols && keep[col_pos]) seq_buf.push_back(c);
+                if (col_pos < ncols && keep[col_pos]) {
+                    seq_buf.push_back(c);
+                    if (c != '-' && c != '.') ++cur_non_gap;
+                }
                 ++col_pos;
             }
         }
     }
-    if (in_rec) {
-        seq_buf.push_back('\n');
-        fout.write(seq_buf.data(), (streamsize)seq_buf.size());
-    }
+    if (in_rec) finish_rec_p2();
     if (f2.bad()) throw runtime_error("Cannot read " + in_path);
     finish_output(fout, out_path);
 
     double dt = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
-    printf("{\"n_sequences\":%zu,\"raw_cols\":%zu,\"kept_cols\":%zu,\"retention_pct\":%.2f,\"max_gap\":%.4f,\"elapsed_s\":%.6f}\n",
-           n_seqs, ncols, kept_cols, 100.0 * (double)kept_cols / (double)ncols, max_gap, dt);
+    ostringstream ids_js;
+    ids_js << '[';
+    for (size_t i = 0; i < all_gap_ids.size(); ++i) {
+        if (i) ids_js << ',';
+        ids_js << '"' << json_escape(all_gap_ids[i]) << '"';
+    }
+    ids_js << ']';
+    printf("{\"n_sequences\":%zu,\"raw_cols\":%zu,\"kept_cols\":%zu,\"retention_pct\":%.2f,"
+           "\"max_gap\":%.4f,\"n_all_gap_seqs\":%zu,\"all_gap_ids\":%s,\"n_low_cov_seqs\":%zu,\"elapsed_s\":%.6f}\n",
+           n_seqs, ncols, kept_cols, 100.0 * (double)kept_cols / (double)ncols,
+           max_gap, n_all_gap_seqs, ids_js.str().c_str(), n_low_cov_seqs, dt);
     check_stdout();
     return 0;
 }

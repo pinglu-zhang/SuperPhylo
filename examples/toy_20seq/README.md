@@ -16,7 +16,7 @@ From the repository root (after `make && pip install -e .`):
 
 ```bash
 # 1. Build a SuperMRE (Proj20) consensus tree + per-edge table
-./bin/supermre --edge-table /tmp/toy_edges.tsv /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
+./bin/supermre --edge-table /tmp/toy_edges.tsv -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
 
 # 2. Run full depth-stratified diagnostics, Perturbation-TBE rogue detection,
 #    multi-rank taxonomy anatomy, benchmark scoring, convergence curve, iTOL export & report.md

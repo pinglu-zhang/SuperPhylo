@@ -129,7 +129,7 @@ def run_tree_ensemble(
         if gpu_pool is not None:
             gpu_id = gpu_pool.get()
         try:
-            tmp_nwk = out_dir / f"{stem}.nwk.tmp"
+            tmp_nwk = out_dir / f"{stem}.nwk.tmp.{os.getpid()}.{threading.get_ident()}"
             tmp_nwk.unlink(missing_ok=True)
             with stage_uncompressed_file(
                 msa,

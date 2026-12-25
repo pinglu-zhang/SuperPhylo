@@ -52,6 +52,58 @@ def stratified_replicates(count: int = 25) -> List[ReplicateSpec]:
     return extra
 
 
+def available_cpu_count() -> int:
+    """Return CPU cores available to this process under Linux cgroups/taskset and SLURM."""
+    count: Optional[int] = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                count = aff
+        except OSError:
+            pass
+    if count is None:
+        count = os.cpu_count() or 1
+    slurm = os.environ.get("SLURM_CPUS_PER_TASK")
+    if slurm:
+        try:
+            slurm_n = int(slurm.strip())
+            if slurm_n > 0:
+                count = min(count, slurm_n)
+        except ValueError:
+            pass
+    return max(1, count)
+
+
+def select_replicates(items: List, spec: str, name_fn) -> List:
+    """Select a subset of replicates by 0-based index, inclusive range (e.g. '0-3'), or exact name."""
+    if not spec or not spec.strip():
+        raise ValueError("--replicate requires a 0-based index, range (e.g. 0-3), or replicate name")
+    by_name = {name_fn(item): idx for idx, item in enumerate(items)}
+    chosen = set()
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            raise ValueError(f"Empty token in --replicate={spec!r}")
+        if re.fullmatch(r"\d+", tok):
+            idx = int(tok)
+            if not 0 <= idx < len(items):
+                raise ValueError(f"Replicate index {idx} out of range [0, {len(items) - 1}]")
+            chosen.add(idx)
+        elif re.fullmatch(r"\d+-\d+", tok):
+            a_s, b_s = tok.split("-", 1)
+            a, b = int(a_s), int(b_s)
+            if a > b or not (0 <= a and b < len(items)):
+                raise ValueError(f"Replicate range '{tok}' out of range [0, {len(items) - 1}]")
+            chosen.update(range(a, b + 1))
+        elif tok in by_name:
+            chosen.add(by_name[tok])
+        else:
+            sample = ", ".join(list(by_name.keys())[:5])
+            raise ValueError(f"Unknown replicate '{tok}' in --replicate (available e.g. 0..{len(items) - 1}, {sample})")
+    return [items[i] for i in sorted(chosen)]
+
+
 def parse_gpu_ids(gpus: Optional[str]) -> List[str]:
     """Parse a comma-separated GPU ID string (e.g. '0,1,2') into clean IDs."""
     if gpus is None:
@@ -262,6 +314,8 @@ class RunConfig:
     collapse_proj: float = 0.20
     refit_branch_lengths: bool = False
     taxonomy_path: Optional[Path] = None
+    replicate_filter: Optional[str] = None
+    compact_work: bool = False
     keep_work: bool = False
     force: bool = False
     quiet: bool = False
@@ -282,6 +336,8 @@ class RunConfig:
             raise ValueError("--device must be auto, cpu or gpu")
         if self.restore_duplicates and not self.dedup:
             raise ValueError("--restore-duplicates requires --dedup")
+        if self.compact_work and self.keep_work:
+            raise ValueError("--compact-work cannot be combined with --keep-work")
         if self.outgroup is not None:
             cleaned = [tok.strip() for tok in self.outgroup if tok.strip()]
             if not cleaned:

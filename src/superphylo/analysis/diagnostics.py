@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -443,3 +445,111 @@ def export_itol_annotations(
             exported["rogue_bars"] = str(rog_path)
 
     return exported
+
+
+_NEWICK_META_NHX = set(" \t\r\n(),:;[]'\"")
+
+
+def _quote_nhx_label(label: str) -> str:
+    if not any(ch in _NEWICK_META_NHX for ch in label):
+        return label
+    return "'" + label.replace("'", "''") + "'"
+
+
+def export_nhx_tree(
+    target_nwk: Path,
+    diag_dir: Path,
+    out_nhx: Path,
+) -> Optional[Path]:
+    """Export an offline NHX-annotated Newick tree (for FigTree, Dendroscope, ggtree::read.nhx)."""
+    edges_tsv = diag_dir / "edges_diagnostics.tsv"
+    if not target_nwk.is_file() or not edges_tsv.is_file():
+        return None
+    root, children, labels, supports, lengths = parse_newick_full(target_nwk)
+    n_nodes = len(children)
+
+    # Iterative parent, depth, and leaf lookup
+    parent = [-1] * n_nodes
+    depth = [0] * n_nodes
+    leaf_node: Dict[str, int] = {}
+    stack = [root]
+    while stack:
+        u = stack.pop()
+        if not children[u]:
+            leaf_node[labels[u]] = u
+        else:
+            for v in children[u]:
+                parent[v] = u
+                depth[v] = depth[u] + 1
+                stack.append(v)
+
+    def lca(a: int, b: int) -> int:
+        while depth[a] > depth[b]:
+            a = parent[a]
+        while depth[b] > depth[a]:
+            b = parent[b]
+        while a != b:
+            a = parent[a]
+            b = parent[b]
+        return a
+
+    nhx_comments: List[Optional[str]] = [None] * n_nodes
+    n_annotated = 0
+    with edges_tsv.open("r", encoding="utf-8", errors="replace") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            la = (row.get("lca_leaf_a") or "").strip()
+            lb = (row.get("lca_leaf_b") or "").strip()
+            na = leaf_node.get(la)
+            nb = leaf_node.get(lb)
+            if na is None or nb is None or na == nb:
+                continue
+            u = lca(na, nb)
+            if u == root or not children[u]:
+                continue
+            fields = [
+                f"tier={row.get('depth_tier', '')}",
+                f"ebc={float(row.get('ebc', '0')):.4f}",
+                f"light={row.get('traffic_light', '')}",
+            ]
+            sh_v = float(row.get("sh_support", "-1"))
+            if sh_v >= 0.0:
+                fields.append(f"sh={sh_v:.4f}")
+            tbe_v = float(row.get("pert_tbe", "-1"))
+            if tbe_v >= 0.0:
+                fields.append(f"tbe={tbe_v:.4f}")
+            nhx_comments[u] = "[&&NHX:" + ":".join(fields) + "]"
+            n_annotated += 1
+
+    if n_annotated == 0:
+        return None
+
+    parts: List[str] = []
+    wstack: List[List[int]] = [[root, 0]]
+    while wstack:
+        top = wstack[-1]
+        u, idx = top[0], top[1]
+        if not children[u]:
+            parts.append(_quote_nhx_label(labels[u]))
+            if lengths[u] is not None:
+                parts.append(":" + lengths[u])
+            wstack.pop()
+        elif idx == len(children[u]):
+            parts.append(")")
+            if u != root:
+                if supports[u] is not None:
+                    parts.append(supports[u])
+                if lengths[u] is not None:
+                    parts.append(":" + lengths[u])
+                if nhx_comments[u] is not None:
+                    parts.append(nhx_comments[u])
+            wstack.pop()
+        else:
+            parts.append("(" if idx == 0 else ",")
+            top[1] += 1
+            wstack.append([children[u][idx], 0])
+    parts.append(";\n")
+    out_nhx.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_nhx.with_suffix(f"{out_nhx.suffix}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text("".join(parts), encoding="utf-8")
+    tmp.replace(out_nhx)
+    return out_nhx

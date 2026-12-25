@@ -1,0 +1,58 @@
+cff-version: 1.2.0
+message: "If you use SuperPhylo, please cite this repository along with SuperMUSCLE, SuperFastTree, and the upstream MUSCLE 5, VeryFastTree, and FastTree-2 publications."
+title: "SuperPhylo"
+version: "1.0.0"
+license: "GPL-3.0-or-later"
+repository-code: "https://github.com/pinglu-zhang/SuperPhylo"
+authors:
+  - family-names: "Zhang"
+    given-names: "Pinglu"
+references:
+  - type: software
+    title: "SuperMUSCLE"
+    authors:
+      - family-names: "Zhang"
+        given-names: "Pinglu"
+    repository-code: "https://github.com/pinglu-zhang/SuperMUSCLE"
+    version: "1.0.0"
+  - type: software
+    title: "SuperFastTree"
+    authors:
+      - family-names: "Zhang"
+        given-names: "Pinglu"
+    repository-code: "https://github.com/pinglu-zhang/SuperFastTree"
+    version: "1.0.0"
+  - type: article
+    title: "Muscle5: High-accuracy alignment ensembles enable unbiased assessments of sequence homology and phylogeny"
+    authors:
+      - family-names: "Edgar"
+        given-names: "Robert C."
+    journal: "Nature Communications"
+    volume: 13
+    year: 2022
+    doi: "10.1038/s41467-022-34630-w"
+  - type: article
+    title: "Efficient phylogenetic tree inference for massive taxonomic datasets: harnessing the power of a server to analyze 1 million taxa"
+    authors:
+      - family-names: "Piñeiro"
+        given-names: "César"
+      - family-names: "Pichel"
+        given-names: "Juan C."
+    journal: "GigaScience"
+    volume: 13
+    year: 2024
+    doi: "10.1093/gigascience/giae055"
+  - type: article
+    title: "FastTree 2 – Approximately Maximum-Likelihood Trees for Large Alignments"
+    authors:
+      - family-names: "Price"
+        given-names: "Morgan N."
+      - family-names: "Dehal"
+        given-names: "Paramvir S."
+      - family-names: "Arkin"
+        given-names: "Adam P."
+    journal: "PLoS ONE"
+    volume: 5
+    issue: 3
+    year: 2010
+    doi: "10.1371/journal.pone.0009490"

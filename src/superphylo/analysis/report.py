@@ -122,6 +122,19 @@ def generate_markdown_report(
     if summary.get("rooting", {}).get("rooted"):
         og = ", ".join(summary["rooting"].get("outgroup", []))
         lines.append(f"- Outgroup rooting: `{og}`")
+    if summary.get("trim_warnings"):
+        n_rep_warn = len(summary["trim_warnings"])
+        sample_ids = []
+        for item in summary["trim_warnings"]:
+            for sid in item.get("all_gap_ids", []):
+                if sid not in sample_ids:
+                    sample_ids.append(sid)
+                if len(sample_ids) >= 5:
+                    break
+        lines.append(
+            f"- **Trimming warning**: All-gap sequences remained after gap filtering in {n_rep_warn} "
+            f"replicate(s) (e.g. {', '.join(f'`{s}`' for s in sample_ids)})."
+        )
     if "support_kind" in summary:
         lines.append(f"- Target tree support type `{summary['support_kind']}`")
     if "topology" in summary:
@@ -309,6 +322,19 @@ def generate_markdown_report(
             lines.append("### Single-Tree Representative (`single_tree.nwk`, Gold & Red-SH)")
             for k, v in itol_single.items():
                 lines.append(f"- **{k}**: `{v}`")
+        lines.append("")
+
+    # 7. Offline NHX Exports
+    nhx = summary.get("nhx")
+    if nhx:
+        lines.append("## 7. Offline NHX Annotated Trees")
+        lines.append("")
+        lines.append("Open directly in FigTree, Dendroscope, or R (`treeio::read.nhx()` / `ggtree`) without uploading to iTOL.")
+        if isinstance(nhx, dict):
+            for k, v in nhx.items():
+                lines.append(f"- **{k}**: `{v}`")
+        else:
+            lines.append(f"- **annotated**: `{nhx}`")
         lines.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

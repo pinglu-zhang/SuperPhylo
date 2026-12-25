@@ -80,6 +80,20 @@ Pass unique nonnegative CUDA indices with `--gpus`. One worker per listed GPU ru
 superphylo run -i seqs.fa -o out_dir --gpus 0,1,2,3 -t 16
 ```
 
+### Multi-Node / SLURM Job-Array Sharding (`--replicate`)
+
+For very large datasets on HPC clusters, distribute replicates across a SLURM job array (`#SBATCH --array=0-24`) sharing one output directory, then run a final merge command without `--replicate`:
+
+```bash
+# Array job: each task aligns, trims, and builds its own replicate tree
+superphylo run -i large.fa -o shared_out --replicate "$SLURM_ARRAY_TASK_ID" --gpus 0
+
+# Merge job (after array completes): reuses all 25 cached trees and runs SuperMRE + Analyze
+superphylo run -i large.fa -o shared_out --compact-work
+```
+
+Default thread allocation respects Linux cgroups (`sched_getaffinity`) and `SLURM_CPUS_PER_TASK`. Pass `--compact-work` on large runs to remove intermediate trimmed MSAs once consensus and optional refitting finish while preserving checkpoints.
+
 ### Single-GPU or CPU-Only Execution
 
 ```bash
@@ -169,6 +183,9 @@ This layout shows a complete FASTA run with at least two replicate trees. `--msa
 │   ├── itol_ebc_labels.txt         # Optional, for eligible branches
 │   ├── itol_rogue_bars.txt         # Optional, when transfers were attributed
 │   └── single_tree/                # iTOL v5 GOLD & RED_SH overlays for single_tree.nwk
+├── nhx/
+│   ├── superphylo.nhx              # Offline NHX-annotated consensus tree (FigTree / Dendroscope / ggtree)
+│   └── single_tree.nhx             # Offline NHX-annotated single-tree representative (with Gold/Red-SH)
 ├── taxonomy/                       # Created when --tax is supplied
 │   └── taxonomy_<rank>.tsv         # Per-taxon F1, ensemble monophyly & shattered-clade anatomy
 └── work/
