@@ -27,7 +27,8 @@ from superphylo.analysis.report import generate_markdown_report
 from superphylo.analysis.topology import build_leaf_hash_map, inspect_tree, normalized_rf
 from superphylo.cli import _detect_environment, build_parser, main as cli_main
 from superphylo.config import REPO_ROOT, RunConfig, ToolPaths, parse_gpu_ids, stratified_replicates
-from superphylo.consensus import build_consensus, refit_branch_lengths, restore_leaf_ids, transfer_supports
+from superphylo.consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
+                                    restore_leaf_ids, root_tree_on_outgroup, transfer_supports)
 from superphylo.msa import run_msa_ensemble
 from superphylo.qc import run_input_qc
 from superphylo.runner import CommandResult, open_text_stream, parse_native_json, run_command
@@ -1060,6 +1061,10 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertEqual(first["diagnostics_consensus"]["support_kind"], "ebc")
             self.assertEqual(first["diagnostics_single_tree"]["support_kind"], "sh")
             self.assertEqual(set(build_leaf_hash_map(out / "superphylo.nwk")[0]), {"a:1", "b:2", "c:3", "d:4"})
+            self.assertTrue((out / "single_tree.nwk").is_file())
+            self.assertEqual(set(build_leaf_hash_map(out / "single_tree.nwk")[0]), {"a:1", "b:2", "c:3", "d:4"})
+            self.assertTrue((out / "itol" / "single_tree" / "itol_traffic_light.txt").is_file())
+            self.assertNotIn("SP000", (out / "itol" / "single_tree" / "itol_traffic_light.txt").read_text())
             for folder in ("consensus", "single_tree"):
                 edges = (out / "diagnostics" / folder / "edges_diagnostics.tsv").read_text()
                 self.assertNotIn("SP000", edges)
@@ -1169,6 +1174,212 @@ class SuperPhyloTestSuite(unittest.TestCase):
             rogue_lines = (out_dir / "diagnostics" / "rogue_taxa.tsv").read_text(encoding="utf-8").splitlines()
             self.assertGreaterEqual(len(rogue_lines), 2)
             self.assertEqual(rogue_lines[1].split("\t")[1], "T20", f"Expected T20 #1 rogue, got: {rogue_lines[1]}")
+
+    def test_supermre_out_flag_overwrite_guard_and_median_branch_lengths(self) -> None:
+        binary = ToolPaths.discover().supermre
+        if binary is None:
+            self.skipTest("bin/supermre not built")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t1, t2, t3 = root / "t1.nwk", root / "t2.nwk", root / "t3.nwk"
+            t1.write_text("((A:0.1,B:0.2)0.95:0.3,(C:0.4,(D:0.5,E:0.6)0.9:0.7)0.9:0.8);\n", encoding="utf-8")
+            t2.write_text("((A:0.1,B:0.2)0.95:0.3,(C:0.4,(D:0.5,E:0.6)0.9:0.7)0.9:0.8);\n", encoding="utf-8")
+            t3.write_text("((A:0.3,B:0.2)0.95:0.5,(C:0.4,(D:0.5,E:0.6)0.9:0.7)0.9:0.8);\n", encoding="utf-8")
+
+            # 1. Wildcard-style mistake `supermre t1 t2 t3` must NOT overwrite existing Newick t1
+            orig_t1 = t1.read_text(encoding="utf-8")
+            guard = subprocess.run([str(binary), str(t1), str(t2), str(t3)], capture_output=True, text=True)
+            self.assertNotEqual(guard.returncode, 0)
+            self.assertIn("Refusing to overwrite", guard.stderr)
+            self.assertEqual(t1.read_text(encoding="utf-8"), orig_t1)
+
+            # 2. Safe -o output emits median branch lengths + --binary-out
+            out_nwk = root / "cons.nwk"
+            bin_nwk = root / "cons_bin.nwk"
+            p = subprocess.run(
+                [str(binary), "-o", str(out_nwk), "--binary-out", str(bin_nwk), str(t1), str(t2), str(t3)],
+                capture_output=True, text=True, check=True,
+            )
+            meta = json.loads(p.stdout.strip())
+            self.assertTrue(meta["has_branch_lengths"])
+            self.assertIn(":0.1", out_nwk.read_text(encoding="utf-8"))
+            self.assertTrue(inspect_tree(bin_nwk)["is_strictly_binary"])
+
+            # 3. --no-branch-lengths suppresses lengths
+            out_nobl = root / "cons_nobl.nwk"
+            p2 = subprocess.run(
+                [str(binary), "--no-branch-lengths", "-o", str(out_nobl), str(t1), str(t2), str(t3)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertFalse(json.loads(p2.stdout.strip())["has_branch_lengths"])
+            self.assertNotIn(":", out_nobl.read_text(encoding="utf-8"))
+
+    def test_refit_with_proj20_polytomy_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cons_poly = root / "cons_poly.nwk"
+            cons_bin = root / "cons_bin.nwk"
+            msa = root / "trim.afa"
+            out = root / "refit.nwk"
+            msa.write_text(">A\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n>E\nTTGA\n", encoding="utf-8")
+            # Consensus has 1 split (A,B) and a 4-way polytomy; pre-collapse binary has extra split (D,E).
+            cons_poly.write_text("((A,B)0.8,C,D,E);\n", encoding="utf-8")
+            cons_bin.write_text("((A,B)0.8,C,(D,E)0.04);\n", encoding="utf-8")
+
+            def emulate(cmd, **kwargs):
+                self.assertIn(str(cons_bin), cmd)
+                Path(cmd[cmd.index("-out") + 1]).write_text(
+                    "((A:0.11,B:0.12):0.25,C:0.31,(D:0.14,E:0.15):0.02);\n",
+                    encoding="utf-8",
+                )
+                return CommandResult(0, 0.05, "", "")
+
+            with patch("superphylo.consensus.run_command", side_effect=emulate):
+                res = refit_branch_lengths(cons_poly, msa, out, tree_bin=Path("mock"), binary_nwk=cons_bin)
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["refit_mode"], "binary_then_collapse")
+            self.assertEqual(res["collapsed_edges"], 1)
+            self.assertEqual(res["matched_supports"], 1)
+            self.assertEqual(res["internal_nodes"], 1)
+            self.assertAlmostEqual(normalized_rf(cons_poly, out), 0.0)
+            txt = out.read_text(encoding="utf-8")
+            self.assertIn("0.8:0.25", txt)
+            self.assertIn("D:0.14", txt)
+            self.assertFalse(inspect_tree(out)["is_strictly_binary"])
+
+    def test_restore_duplicates_and_outgroup_rooting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tree = root / "tree.nwk"
+            tree.write_text("((A:0.1,B:0.2)0.9:0.3,(C:0.4,D:0.5)0.8:0.6,E:0.7);\n", encoding="utf-8")
+
+            # 1. Single-leaf & multi-leaf outgroup rooting preserve unrooted splits
+            rooted1 = root / "rooted1.nwk"
+            r1 = root_tree_on_outgroup(tree, ["E"], rooted1)
+            self.assertTrue(r1["rooted"])
+            self.assertAlmostEqual(normalized_rf(tree, rooted1), 0.0)
+            self.assertTrue(rooted1.read_text(encoding="utf-8").startswith("(E:0.35,"))
+
+            rooted2 = root / "rooted2.nwk"
+            r2 = root_tree_on_outgroup(tree, ["C", "D"], rooted2)
+            self.assertEqual(r2["outgroup_size"], 2)
+            self.assertAlmostEqual(normalized_rf(tree, rooted2), 0.0)
+            self.assertIn("0.8:0.3", rooted2.read_text(encoding="utf-8"))
+
+            with self.assertRaisesRegex(ValueError, "not monophyletic"):
+                root_tree_on_outgroup(tree, ["A", "C"], root / "bad_og.nwk")
+            with self.assertRaisesRegex(ValueError, "not found"):
+                root_tree_on_outgroup(tree, ["Z"], root / "missing_og.nwk")
+
+            # 2. Restore duplicate sequences as zero-length sister tips
+            dm = root / "dedup_map.tsv"
+            dm.write_text(
+                "representative_id\tmember_orig_id\n"
+                "A\tA\nA\tA_dup1\nA\tA_dup2\nB\tB\n",
+                encoding="utf-8",
+            )
+            restored = root / "restored.nwk"
+            n_rest = restore_duplicate_leaves(rooted1, dm, restored)
+            self.assertEqual(n_rest, 2)
+            self.assertEqual(inspect_tree(restored)["n_leaves"], 7)
+            rtxt = restored.read_text(encoding="utf-8")
+            self.assertIn("(A:0,A_dup1:0,A_dup2:0):0.1", rtxt)
+
+    def test_auto_device_gpu_msa_and_worker_thread_budget(self) -> None:
+        if os.name != "posix":
+            self.skipTest("Mock executable shell script test runs on POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_muscle = root / "mock_muscle.sh"
+            call_log = root / "calls.log"
+            mock_muscle.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = --version ]; then echo 'SuperMUSCLE 1.0.0'; exit 0; fi\n"
+                "if [ \"$1\" = -h ]; then echo '    -gpu (default: CPU only)'; exit 0; fi\n"
+                f"out=''\nprev=''\n"
+                f"for a in \"$@\"; do if [ \"$prev\" = '-output' ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                f"echo \"$*\" >> \"{call_log}\"\n"
+                f"printf '>A\\nACGT\\n>B\\nACGA\\n>C\\nTCGT\\n>D\\nTCGA\\n' > \"$out\"\n",
+                encoding="utf-8",
+            )
+            mock_muscle.chmod(mock_muscle.stat().st_mode | stat.S_IEXEC)
+            fa = root / "in.fa"
+            fa.write_text(">A\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n", encoding="utf-8")
+            reps = stratified_replicates(1)
+            cfg = RunConfig(output_dir=root / "out_auto", requested_device="auto", threads=2,
+                            quiet=True, tools=ToolPaths(supermuscle=mock_muscle))
+            with patch("superphylo.config.has_cuda_hardware", return_value=True):
+                self.assertEqual(cfg.resolve_msa_device(probe=True), "gpu")
+                run_msa_ensemble(fa, root / "out_auto/msa", reps, cfg)
+            self.assertIn(" -gpu", call_log.read_text(encoding="utf-8"))
+
+            # Worker thread division avoids oversubscription when -t is omitted
+            with patch("os.cpu_count", return_value=16):
+                plan = self._dry_run("-i", fa, "-o", root / "unused", "--device", "cpu", "--workers", 4)
+            self.assertEqual(plan["threads"], 4)
+            self.assertEqual(plan["worker_threads_total"], 16)
+
+    def test_msa_preflight_heartbeat_report_lca_and_analyze_ebc_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. --msa pre-flight catches mismatched IDs & unsafe Newick punctuation upfront
+            m1, m2 = root / "m1.afa", root / "m2.afa"
+            m1.write_text(">A\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n", encoding="utf-8")
+            m2.write_text(">A\nACGT\n>B\nACGA\n>C\nTCGT\n>E\nTCGA\n", encoding="utf-8")
+            cfg = RunConfig(output_dir=root / "out_m", msa_inputs=[m1, m2], until="trim", tools=ToolPaths())
+            with self.assertRaisesRegex(ValueError, "sequence ID mismatch"):
+                run_pipeline(cfg)
+            m2.write_text(">A:1\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n", encoding="utf-8")
+            cfg.msa_inputs = [m2]
+            with self.assertRaisesRegex(ValueError, "Unsafe Newick"):
+                run_pipeline(cfg)
+
+            # 2. Heartbeat logs progress & live log path for slow subprocesses
+            log = root / "slow.log"
+            err = io.StringIO()
+            with redirect_stderr(err):
+                run_command([sys.executable, "-c", "import time; time.sleep(0.18)"],
+                            log_file=log, label="[test] slow", quiet=False, heartbeat_seconds=0.05)
+            self.assertIn("Still running [test] slow", err.getvalue())
+            self.assertIn(str(log), err.getvalue())
+
+            # 3. `analyze` warns when consensus-like EBC labels are analyzed with default --support-kind sh
+            t_cons = root / "superphylo.nwk"
+            t_rep = root / "rep.nwk"
+            t_cons.write_text("(((A,B)1,(C,D)1)1,E,F);\n", encoding="utf-8")
+            t_rep.write_text("(((A,B)0.95,(C,D)0.92)0.98,E,F);\n", encoding="utf-8")
+            with patch.object(ToolPaths, "discover", return_value=ToolPaths()):
+                err_sh = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err_sh):
+                    rc = cli_main(["analyze", "--tree", str(t_cons), "--replicates", str(t_rep),
+                                   "-o", str(root / "ana_warn")])
+                self.assertEqual(rc, 0)
+                self.assertIn("--support-kind ebc", err_sh.getvalue())
+
+                err_ebc = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err_ebc):
+                    rc = cli_main(["analyze", "--tree", str(t_cons), "--replicates", str(t_rep),
+                                   "--support-kind", "ebc", "-o", str(root / "ana_ebc")])
+                self.assertEqual(rc, 0)
+                self.assertNotIn("--support-kind ebc", err_ebc.getvalue())
+
+            # 4. Red-Flag table in report.md includes LCA Leaf Pair
+            rf_dir = root / "diag_rf"
+            rf_dir.mkdir()
+            (rf_dir / "red_flags.tsv").write_text(
+                "edge_id\tclade_size\trel_depth\tdepth_tier\tsh_support\texact_count\tebc\t"
+                "traffic_light\tpert_tbe\tpert_tbe_tol\tmean_transfer\tbranch_length\tlca_leaf_a\tlca_leaf_b\n"
+                "7\t5\t0.25\tdeep\t0.990\t1\t0.04\tRED_SH\t0.40\t0.10\t2.0\t0.1\tLeafA\tLeafB\n",
+                encoding="utf-8",
+            )
+            rep_md = generate_markdown_report(
+                {"diagnostics": {"n_leaves": 20, "n_replicates": 25, "n_target_splits": 17,
+                                 "support_kind": "sh", "tiers": {}, "thresholds": {}}},
+                root / "rf_report.md",
+                diag_dir=rf_dir,
+            ).read_text(encoding="utf-8")
+            self.assertIn("LCA Leaf Pair", rep_md)
+            self.assertIn("`LeafA` \\| `LeafB`", rep_md)
 
 
 if __name__ == "__main__":

@@ -110,8 +110,18 @@ def generate_markdown_report(
         ])
         if summary["leaf_set"] == "representatives":
             lines.append("Only representatives appear in the tree. See `work/qc/dedup_map.tsv` for membership.")
+        elif summary["leaf_set"] == "all_restored":
+            lines.append(
+                f"Identical sequences ({summary.get('restored_duplicate_leaves', 0):,}) were grafted back "
+                "onto `superphylo.nwk` as zero-length sister tips. See `work/qc/dedup_map.tsv`."
+            )
     if "output_tree" in summary:
         lines.append(f"- Tree file `{summary['output_tree']}`")
+    if "single_tree" in summary:
+        lines.append(f"- Single-tree representative `{summary['single_tree']}`")
+    if summary.get("rooting", {}).get("rooted"):
+        og = ", ".join(summary["rooting"].get("outgroup", []))
+        lines.append(f"- Outgroup rooting: `{og}`")
     if "support_kind" in summary:
         lines.append(f"- Target tree support type `{summary['support_kind']}`")
     if "topology" in summary:
@@ -167,17 +177,20 @@ def generate_markdown_report(
                 tol = _pct(thresholds.get("tbe_max_frac", 0.05))
                 lines.append(f"### Top Mid/Deep Red-Flag Splits (SH ≥ {sh} and EBC < {ebc})")
                 lines.append("")
-                lines.append(f"| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Within {tol} transfer tolerance | Frequency band |")
-                lines.append("| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+                lines.append(f"| Edge | Tier | Clade Size | Rel Depth | SH | Exact EBC | Pert-TBE | Within {tol} transfer tolerance | Frequency band | LCA Leaf Pair |")
+                lines.append("| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |")
                 for r in mid_deep_red[:20]:
                     ptol = float(r.get("pert_tbe_tol", "-1"))
                     ptbe = float(r.get("pert_tbe", "-1"))
                     ptbe_s = f"{ptbe:.3f}" if ptbe >= 0 else "n/a"
                     ptol_s = f"{ptol*100:.1f}%" if ptol >= 0 else "n/a"
+                    la = (r.get("lca_leaf_a") or "").strip()
+                    lb = (r.get("lca_leaf_b") or "").strip()
+                    lca_s = f"`{la}` \\| `{lb}`" if la and lb else "n/a"
                     lines.append(
                         f"| {r['edge_id']} | {r['depth_tier']} | {int(r['clade_size']):,} | "
                         f"{float(r['rel_depth'])*100:.2f}% | {float(r['sh_support']):.3f} | "
-                        f"{float(r['ebc'])*100:.1f}% | {ptbe_s} | {ptol_s} | {_tbe_band(ptol)} |"
+                        f"{float(r['ebc'])*100:.1f}% | {ptbe_s} | {ptol_s} | {_tbe_band(ptol)} | {lca_s} |"
                     )
                 lines.append("")
 
@@ -280,12 +293,22 @@ def generate_markdown_report(
 
     # 6. iTOL Exports
     itol = summary.get("itol")
-    if itol:
+    itol_single = summary.get("itol_single_tree")
+    if itol or itol_single:
         lines.append("## 6. iTOL Visualization Annotations")
         lines.append("")
         lines.append("Load the following annotation files with the corresponding tree in [iTOL](https://itol.embl.de/).")
-        for k, v in itol.items():
-            lines.append(f"- **{k}**: `{v}`")
+        if itol:
+            if itol_single:
+                lines.append("")
+                lines.append("### Consensus Tree (`superphylo.nwk`)")
+            for k, v in itol.items():
+                lines.append(f"- **{k}**: `{v}`")
+        if itol_single:
+            lines.append("")
+            lines.append("### Single-Tree Representative (`single_tree.nwk`, Gold & Red-SH)")
+            for k, v in itol_single.items():
+                lines.append(f"- **{k}**: `{v}`")
         lines.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

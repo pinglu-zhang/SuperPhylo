@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,7 @@ struct Taxa {
 struct Tree {
     vector<int> parent, order;      // preorder, with the anchor leaf first
     vector<double> weight, length; // confidence and distance to parent
+    vector<double> raw_length;     // unnormalized parsed branch lengths (-1 if absent)
     int size() const { return (int)parent.size(); }
 };
 
@@ -256,6 +258,8 @@ struct Newick {
                 stack.push_back(v);
             }
         }
+        // Keep unnormalized branch lengths for consensus output before scaling.
+        t.raw_length = t.length;
         // Conditional reliability of an observed split. A length competes
         // against the typical positive internal length in this tree. The
         // ratio is invariant under a change of evolutionary distance units.
@@ -356,10 +360,17 @@ struct Consensus {
     }
 };
 
-static Consensus majority(const vector<Tree> &trees, int n, Counts &counts) {
+struct KeyHash {
+    size_t operator()(Key k) const noexcept {
+        return (size_t)(k.a ^ (k.b * 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+static Consensus majority(const vector<Tree> &trees, int n, Counts &counts,
+                          vector<vector<Key>> &keys) {
     Consensus c(n);
     int r = (int)trees.size();
-    vector<vector<Key>> keys(r);
+    keys.assign(r, {});
     vector<vector<int>> sizes(r);
     #pragma omp parallel for
     for (int j = 0; j < r; ++j) {
@@ -1235,8 +1246,102 @@ static string quote(const string &s) {
     return out + "'";
 }
 
+static double median_value(vector<double> &vals) {
+    if (vals.empty()) return 0.0;
+    auto mid = vals.begin() + (ptrdiff_t)(vals.size() / 2);
+    nth_element(vals.begin(), mid, vals.end());
+    double m = *mid;
+    if (vals.size() % 2 == 0) {
+        m = 0.5 * (m + *max_element(vals.begin(), mid));
+    }
+    return m;
+}
+
+static bool compute_branch_lengths(const vector<Tree> &trees, const Consensus &c,
+                                   const vector<vector<Key>> &tree_keys,
+                                   vector<double> &edge_len) {
+    int n = c.n;
+    int m = (int)c.parent.size();
+    int r = (int)trees.size();
+    bool has_any = false;
+    for (int j = 0; j < r && !has_any; ++j) {
+        for (double x : trees[j].raw_length) {
+            if (x >= 0.0) { has_any = true; break; }
+        }
+    }
+    edge_len.assign(m, -1.0);
+    if (!has_any) return false;
+
+    vector<double> buf;
+    buf.reserve(r);
+    for (int j = 0; j < r; ++j) {
+        if (n < (int)trees[j].raw_length.size() && trees[j].raw_length[n] >= 0.0) {
+            buf.push_back(trees[j].raw_length[n]);
+        }
+    }
+    edge_len[0] = median_value(buf);
+
+    for (int u = 1; u < n; ++u) {
+        buf.clear();
+        for (int j = 0; j < r; ++j) {
+            if (trees[j].raw_length[u] >= 0.0) buf.push_back(trees[j].raw_length[u]);
+        }
+        edge_len[u] = median_value(buf);
+    }
+
+    unordered_map<Key, int, KeyHash> split_slot;
+    vector<int> slot_node;
+    split_slot.reserve((size_t)(m - n) * 2 + 16);
+    for (int u = n + 1; u < m; ++u) {
+        if (c.parent[u] >= 0) {
+            split_slot.emplace(c.key[u], (int)slot_node.size());
+            slot_node.push_back(u);
+        }
+    }
+    vector<vector<double>> samples(slot_node.size());
+    for (int j = 0; j < r; ++j) {
+        const auto &t = trees[j];
+        const auto &tk = tree_keys[j];
+        for (int v = n + 1; v < t.size(); ++v) {
+            if (t.raw_length[v] < 0.0) continue;
+            auto it = split_slot.find(tk[v]);
+            if (it != split_slot.end()) samples[it->second].push_back(t.raw_length[v]);
+        }
+    }
+    for (size_t i = 0; i < slot_node.size(); ++i) {
+        edge_len[slot_node[i]] = median_value(samples[i]);
+    }
+    return true;
+}
+
+static bool looks_like_existing_newick(const string &path) {
+    namespace fs = std::filesystem;
+    error_code ec;
+    if (!fs::is_regular_file(path, ec)) return false;
+    ifstream f(path, ios::binary);
+    if (!f) return false;
+    char ch = 0, first = 0;
+    while (f.get(ch)) {
+        if ((unsigned char)ch > ' ') { first = ch; break; }
+    }
+    if (first != '(') return false;
+    f.clear();
+    f.seekg(0, ios::end);
+    auto sz = f.tellg();
+    if (sz <= 0) return false;
+    auto back = min<streamoff>(sz, 4096);
+    f.seekg(sz - back, ios::beg);
+    string tail((size_t)back, '\0');
+    f.read(tail.data(), back);
+    for (size_t i = (size_t)f.gcount(); i > 0; --i) {
+        if ((unsigned char)tail[i - 1] > ' ') return tail[i - 1] == ';';
+    }
+    return false;
+}
+
 static void write_tree(const char *path, const Taxa &taxa, const Consensus &c,
-                       Counts &counts, int r) {
+                       Counts &counts, int r, const vector<double> &edge_len,
+                       bool write_lengths) {
     auto ch = c.children();
     ch[c.n].push_back(0);
     vector<string> support(r+1);
@@ -1249,15 +1354,26 @@ static void write_tree(const char *path, const Taxa &taxa, const Consensus &c,
     if (!out) {
         throw runtime_error(string("Failed to open output Newick file: ") + path);
     }
+    char lenbuf[48];
     vector<pair<int,int>> stack{{c.n,0}};
     while (!stack.empty()) {
         auto &[u,i] = stack.back();
         if (u < c.n) {
             out << quote(taxa.names[u]);
+            if (write_lengths && edge_len[u] >= 0.0) {
+                snprintf(lenbuf, sizeof(lenbuf), ":%.9g", edge_len[u]);
+                out << lenbuf;
+            }
             stack.pop_back();
         } else if (i == (int)ch[u].size()) {
             out << ')';
-            if (u != c.n) out << support[counts[c.key[u]].count];
+            if (u != c.n) {
+                out << support[counts[c.key[u]].count];
+                if (write_lengths && edge_len[u] >= 0.0) {
+                    snprintf(lenbuf, sizeof(lenbuf), ":%.9g", edge_len[u]);
+                    out << lenbuf;
+                }
+            }
             stack.pop_back();
         } else {
             out << (i ? ',' : '(');
@@ -1286,24 +1402,34 @@ static void append_tree_list(const string &list_path, vector<string> &paths) {
 static void print_usage(const char *prog, FILE *stream = stderr) {
     fprintf(stream,
             "SuperMRE 1.0.0 - Build a consensus tree from Newick replicates\n"
-            "Usage: %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
+            "Usage:\n"
+            "  %s [options] -o out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n"
+            "  %s [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]\n\n"
             "Options:\n"
+            "  -o, --out <nwk>          Output consensus Newick path (recommended; protects against wildcard overwrites)\n"
+            "  --binary-out <nwk>       Also write the pre-collapse strictly binary MRE consensus tree\n"
             "  --collapse-proj <float>  Projection support threshold for unsupported collapse (default 0.20, 0 disables)\n"
             "  --collapse-exact <int>   Max exact replicate count eligible for collapse (default: 1)\n"
             "  --strict-binary          Disable unsupported split collapse\n"
+            "  --no-branch-lengths      Omit median replicate branch lengths from output Newick\n"
+            "  --force                  Allow positional output path to overwrite an existing Newick file\n"
             "  --edge-table <tsv>       Write per-edge consensus EBC/projection statistics TSV\n"
             "  -l, --list <file>        Read replicate tree paths from file (one path per line)\n"
             "  -t, --threads <int>      Number of OpenMP threads\n"
             "  -v, --version            Print version and exit\n"
             "  -h, --help               Show this help message\n",
-            prog);
+            prog, prog);
 }
 
 int main(int argc, char **argv) {
     bool strict_binary = false;
+    bool no_branch_lengths = false;
+    bool force_overwrite = false;
     int collapse_exact = 1;
     double collapse_proj = 0.20;
     int threads = 0;
+    string explicit_out;
+    string binary_out_path;
     string edge_table_path;
     vector<string> list_files;
     vector<string> positional;
@@ -1319,6 +1445,14 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (arg == "--strict-binary") {
                 strict_binary = true;
+            } else if (arg == "--no-branch-lengths") {
+                no_branch_lengths = true;
+            } else if (arg == "--force") {
+                force_overwrite = true;
+            } else if ((arg == "-o" || arg == "--out") && i + 1 < argc) {
+                explicit_out = argv[++i];
+            } else if (arg == "--binary-out" && i + 1 < argc) {
+                binary_out_path = argv[++i];
             } else if (arg == "--collapse-proj" && i + 1 < argc) {
                 collapse_proj = parse_fraction_arg(arg, argv[++i]);
             } else if (arg == "--collapse-exact" && i + 1 < argc) {
@@ -1339,14 +1473,22 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (positional.empty()) {
-            fprintf(stderr, "supermre: error: missing output path\n");
-            print_usage(argv[0]);
-            return 1;
+        string out_path;
+        size_t first_tree_idx = 0;
+        if (!explicit_out.empty()) {
+            out_path = explicit_out;
+        } else {
+            if (positional.empty()) {
+                fprintf(stderr, "supermre: error: missing output path\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            out_path = positional[0];
+            first_tree_idx = 1;
         }
-        string out_path = positional[0];
+
         vector<string> tree_paths;
-        for (size_t i = 1; i < positional.size(); ++i) {
+        for (size_t i = first_tree_idx; i < positional.size(); ++i) {
             if (!positional[i].empty() && positional[i][0] == '@') {
                 append_tree_list(positional[i].substr(1), tree_paths);
             } else {
@@ -1357,13 +1499,17 @@ int main(int argc, char **argv) {
 
         vector<string> inputs = tree_paths;
         inputs.insert(inputs.end(), list_files.begin(), list_files.end());
-        for (size_t i = 1; i < positional.size(); ++i)
+        for (size_t i = first_tree_idx; i < positional.size(); ++i)
             if (positional[i].find('@') == 0) inputs.push_back(positional[i].substr(1));
-        check_outputs(inputs, {out_path, edge_table_path});
         if (tree_paths.empty()) {
             fprintf(stderr, "supermre: error: supply at least one replicate tree\n");
             print_usage(argv[0]);
             return 1;
+        }
+        check_outputs(inputs, {out_path, edge_table_path, binary_out_path});
+        if (explicit_out.empty() && !force_overwrite && looks_like_existing_newick(out_path)) {
+            throw runtime_error("Refusing to overwrite existing Newick tree '" + out_path +
+                                "' passed as positional output. Use -o <out.nwk> <trees...> (or --force).");
         }
 
 #ifdef _OPENMP
@@ -1397,7 +1543,8 @@ int main(int argc, char **argv) {
         size_t splits = 0;
         for (const Tree &t : trees) splits += t.size() - n - 1;
         Counts counts(splits);
-        Consensus c = majority(trees, n, counts);
+        vector<vector<Key>> tree_keys;
+        Consensus c = majority(trees, n, counts, tree_keys);
         int mrc = (int)c.parent.size() - n - 1;
         vector<Index> index;
         if (mrc < n - 3) {
@@ -1415,22 +1562,27 @@ int main(int argc, char **argv) {
             refine(c, index, counts, -1, 0.0, 1);
             ++rounds;
         }
+        vector<double> edge_len;
+        bool has_lengths = !no_branch_lengths && compute_branch_lengths(trees, c, tree_keys, edge_len);
+        if (!binary_out_path.empty()) {
+            write_tree(binary_out_path.c_str(), taxa, c, counts, r, edge_len, has_lengths);
+        }
         vector<char> dropped_mask;
         int collapsed = strict_binary
             ? (dropped_mask.assign(c.parent.size(), 0), 0)
             : collapse_unsupported(c, counts, r, collapse_exact, collapse_proj, dropped_mask);
         int out_splits = (int)c.parent.size() - n - 1 - collapsed;
-        write_tree(out_path.c_str(), taxa, c, counts, r);
+        write_tree(out_path.c_str(), taxa, c, counts, r, edge_len, has_lengths);
         if (!edge_table_path.empty()) {
             write_edge_table(edge_table_path.c_str(), c, counts, r, dropped_mask);
         }
         double dt = chrono::duration<double>(chrono::steady_clock::now() - start).count();
         printf("{\"n_leaves\":%d,\"n_trees\":%d,\"mrc_splits\":%d,\"mre_splits\":%d,"
                "\"collapsed_splits\":%d,\"strict_binary\":%s,\"collapse_exact\":%d,"
-               "\"collapse_proj\":%.4f,\"projection_rounds\":%d,\"elapsed_s\":%.6f}\n",
+               "\"collapse_proj\":%.4f,\"projection_rounds\":%d,\"has_branch_lengths\":%s,\"elapsed_s\":%.6f}\n",
                n, r, mrc, out_splits, collapsed, strict_binary ? "true" : "false",
                strict_binary ? -1 : collapse_exact, strict_binary ? 0.0 : collapse_proj,
-               rounds, dt);
+               rounds, has_lengths ? "true" : "false", dt);
         check_stdout();
         return 0;
     } catch (const exception &ex) {

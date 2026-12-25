@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import shutil
@@ -19,9 +20,9 @@ from .analysis.diagnostics import export_itol_annotations, run_diagnostics
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
 from .analysis.topology import inspect_tree
-from .config import PRESETS, RunConfig, ToolPaths
+from .config import PRESETS, RunConfig, ToolPaths, parse_gpu_ids
 from .pipeline import RUN_STAGES, run_pipeline
-from .runner import log_progress, write_json_atomic
+from .runner import log_progress, log_warning, write_json_atomic
 
 
 def _expand_tree_args(raw: List[str]) -> List[Path]:
@@ -139,7 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reversibly sanitize Newick-unsafe sequence IDs (default: auto)",
     )
     p_run.add_argument("--dedup", action="store_true", help="Keep one leaf per identical sequence and record membership in work/qc/dedup_map.tsv")
-    p_run.add_argument("--refit", action="store_true", help="Refit ML lengths on binary consensus trees. Multifurcations skip refitting.")
+    p_run.add_argument("--restore-duplicates", action="store_true",
+                       help="With --dedup, graft identical sequences back onto superphylo.nwk as zero-length sister tips")
+    p_run.add_argument("--outgroup", type=str, default=None,
+                       help="Comma-separated outgroup leaf ID(s) to root the output tree before diagnostics and iTOL export")
+    p_run.add_argument("--refit", action="store_true",
+                       help="Refit ML branch lengths on consensus tree (fits binary pre-collapse topology and restores Proj20 polytomies)")
     p_run.add_argument(
         "--model",
         type=str.lower, choices=["auto", "lg", "wag", "jtt", "gtr", "jc"],
@@ -148,7 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="Compute device mode")
     p_run.add_argument("--gpus", type=str, default=None, help="Comma-separated GPU IDs (e.g. 0,1,2)")
-    p_run.add_argument("-t", "--threads", type=int, default=None, help="CPU threads per worker (default: auto)")
+    p_run.add_argument("-t", "--threads", type=int, default=None,
+                       help="CPU threads per worker (default: auto, divided across concurrent workers)")
     p_run.add_argument("--workers", type=int, default=1, help="Concurrent CPU replicate workers when --gpus is unset")
     p_run.add_argument("--no-shm", action="store_true", help="Disable /dev/shm staging for compressed MSAs")
     p_run.add_argument(
@@ -241,6 +248,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
 
+def _warn_if_consensus_analyzed_as_sh(target_tree: Path, diag_dir: Optional[Path], quiet: bool) -> None:
+    """Warn if `analyze` is run with default `--support-kind sh` on a consensus tree carrying EBC labels."""
+    if quiet:
+        return
+    looks_ebc = False
+    edges_tsv = (diag_dir / "edges_diagnostics.tsv") if diag_dir is not None else None
+    if edges_tsv is not None and edges_tsv.is_file():
+        labeled = 0
+        matched = 0
+        with edges_tsv.open("r", encoding="utf-8", errors="replace") as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                try:
+                    sh = float(row.get("sh_support", "-1"))
+                    ebc = float(row.get("ebc", "-1"))
+                except ValueError:
+                    continue
+                if sh >= 0.0 and ebc >= 0.0:
+                    labeled += 1
+                    if abs(sh - ebc) <= 1e-3:
+                        matched += 1
+        if labeled >= 3 and matched / labeled >= 0.90:
+            looks_ebc = True
+    elif target_tree.name.lower() in ("superphylo.nwk", "consensus.nwk", "consensus_raw.nwk", "consensus_mllen_ebc.nwk"):
+        looks_ebc = True
+    if looks_ebc:
+        log_warning(
+            f"Internal labels in {target_tree.name} appear to be consensus EBC frequencies rather than "
+            "independent SH supports. Re-run with --support-kind ebc to avoid misleading Gold/Red-SH counts.",
+            quiet=quiet,
+        )
+
+
 def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "check":
@@ -284,6 +323,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 threads=args.threads,
                 diag_bin=tools.superphylo_diag,
             )
+            if args.support_kind == "sh":
+                _warn_if_consensus_analyzed_as_sh(args.tree, diag_out, args.quiet)
             if out_dir is not None and not args.no_itol and diag_out is not None:
                 itol_files = export_itol_annotations(
                     diag_out,
@@ -348,7 +389,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         preset = PRESETS[args.preset]
         replicates = args.replicates if args.replicates is not None else preset["replicates"]
         refit = args.refit or preset["refit_branch_lengths"]
-        threads = args.threads if args.threads is not None else min(16, os.cpu_count() or 1)
+        n_workers = len(parse_gpu_ids(args.gpus)) or max(1, args.workers)
+        threads = args.threads if args.threads is not None else max(1, min(16, (os.cpu_count() or 1) // n_workers))
+        outgroup = ([tok.strip() for tok in args.outgroup.split(",")]
+                    if args.outgroup is not None else None)
         cfg = RunConfig(
             input_fasta=args.input,
             msa_inputs=args.msa,
@@ -358,6 +402,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             max_gap_fraction=args.max_gap,
             sanitize_ids=args.sanitize_ids,
             dedup=args.dedup,
+            restore_duplicates=args.restore_duplicates,
+            outgroup=outgroup,
             tree_engine=args.engine,
             tree_model=args.model,
             requested_device=args.device,

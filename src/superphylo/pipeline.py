@@ -15,11 +15,13 @@ from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import _inspect_taxonomy_columns, evaluate_taxonomy_multi_rank
 from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import RunConfig, parse_gpu_ids, stratified_replicates
-from .consensus import build_consensus, refit_branch_lengths, restore_leaf_ids
+from .consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
+                        restore_leaf_ids, root_tree_on_outgroup)
 from .msa import msa_spec, run_msa_ensemble
-from .qc import run_input_qc
-from .runner import (engine_record, file_record, load_checkpoint, log_progress, read_json,
-                     recorded_input, save_checkpoint, stage_input, stage_spec, write_json_atomic)
+from .qc import _has_unsafe_chars, run_input_qc
+from .runner import (engine_record, file_record, load_checkpoint, log_progress, log_warning,
+                     open_text_stream, read_json, recorded_input, save_checkpoint, stage_input,
+                     stage_spec, write_json_atomic)
 from .tree import (MSA_EXTENSIONS, build_model_flags, detect_msa_alphabet, msa_stem, run_tree_ensemble,
                    tree_spec, validate_stems)
 from .trim import run_msa_trimming, trim_spec
@@ -49,13 +51,63 @@ def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
     return files
 
 
+def _validate_msa_inputs(inputs: List[Path], *, zstd_bin=None) -> None:
+    """Fast streaming header scan to catch unsafe Newick IDs or mismatched leaf sets before inference."""
+    ref_ids = None
+    ref_path = inputs[0]
+    for path in inputs:
+        seen = set()
+        dup = []
+        unsafe = []
+        with open_text_stream(path, zstd_bin=zstd_bin) as fh:
+            for line in fh:
+                if not line.startswith(">"):
+                    continue
+                header = line[1:].strip()
+                if not header:
+                    raise ValueError(f"Empty FASTA header in MSA file: {path}")
+                seq_id = header.split()[0]
+                if seq_id in seen:
+                    dup.append(seq_id)
+                seen.add(seq_id)
+                if _has_unsafe_chars(seq_id):
+                    unsafe.append(seq_id)
+        if dup:
+            raise ValueError(f"Duplicate sequence IDs in {path.name}: {', '.join(sorted(set(dup))[:5])}")
+        if len(seen) < 4:
+            raise ValueError(f"At least 4 sequences are required in {path.name}, found {len(seen)}")
+        if unsafe:
+            raise ValueError(
+                f"Unsafe Newick characters in sequence IDs of {path.name} "
+                f"(e.g. {', '.join(unsafe[:3])}). Sanitize IDs or run from unaligned FASTA (-i)."
+            )
+        if ref_ids is None:
+            ref_ids = seen
+        elif seen != ref_ids:
+            missing = sorted(ref_ids - seen)[:5]
+            extra = sorted(seen - ref_ids)[:5]
+            parts = []
+            if missing:
+                parts.append(f"missing {', '.join(missing)}")
+            if extra:
+                parts.append(f"extra {', '.join(extra)}")
+            raise ValueError(
+                f"MSA sequence ID mismatch between {ref_path.name} ({len(ref_ids)}) and "
+                f"{path.name} ({len(seen)}): {'; '.join(parts)}"
+            )
+
+
 def _run_settings(cfg, inputs, reps, *, dry_run):
     count = len(inputs) if cfg.msa_inputs else len(reps)
     workers = cfg.effective_workers(count)
     device = cfg.resolve_device(probe=not dry_run)
+    msa_device = cfg.resolve_msa_device(probe=not dry_run)
+    tree_device = cfg.resolve_tree_device(probe=not dry_run)
     config = {
         "requested_device": cfg.requested_device,
         "effective_device": device,
+        "msa_device": msa_device,
+        "tree_device": tree_device,
         "effective_workers": workers,
         "worker_threads_total": workers * cfg.threads,
         "input_fasta": str(cfg.input_fasta.resolve()) if cfg.input_fasta else None,
@@ -65,7 +117,8 @@ def _run_settings(cfg, inputs, reps, *, dry_run):
         "n_replicates": count,
         "tools": cfg.tools.as_dict(),
     }
-    for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup", "tree_engine",
+    for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup",
+                "restore_duplicates", "outgroup", "tree_engine",
                 "tree_model", "tree_gamma", "double_precision", "tree_ext", "gpus", "threads",
                 "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
                 "refit_branch_lengths", "keep_work", "force"):
@@ -95,9 +148,12 @@ def _execution_plan(cfg, inputs, config):
 def _prepare_run(cfg, inputs, config, archive_paths):
     work = cfg.output_dir / "work"
     path = work / "run_config.json"
-    log_progress(f"Device requested={cfg.requested_device} effective={config['effective_device']}, "
-                 f"{config['effective_workers']} workers × {cfg.threads} threads = {config['worker_threads_total']}",
-                 quiet=cfg.quiet)
+    log_progress(
+        f"Device requested={cfg.requested_device} effective={config['effective_device']} "
+        f"(msa={config['msa_device']}, tree={config['tree_device']}), "
+        f"{config['effective_workers']} workers × {cfg.threads} threads = {config['worker_threads_total']}",
+        quiet=cfg.quiet,
+    )
     config["input_files"] = [file_record(p) for p in inputs]
     config["taxonomy"] = file_record(cfg.taxonomy_path) if cfg.taxonomy_path else None
     previous = read_json(path)
@@ -211,16 +267,20 @@ def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
     raw = work / "consensus_raw.nwk"
     stats = work / "supermre_stats.json"
     edges = work / "supermre_edges.tsv"
+    need_binary_out = cfg.refit_branch_lengths and not cfg.strict_binary
+    binary_raw = (work / "consensus_binary_raw.nwk") if need_binary_out else None
     done = work / "supermre.done.json"
     spec = stage_spec("supermre", inputs, cfg.tools.identity("supermre"), threads=cfg.threads,
                       strict_binary=cfg.strict_binary, collapse_exact=cfg.collapse_exact,
-                      collapse_proj=cfg.collapse_proj)
-    cached = None if cfg.force else load_checkpoint(done, spec, [raw, stats, edges])
+                      collapse_proj=cfg.collapse_proj, binary_out=need_binary_out)
+    mre_outputs = [raw, stats, edges] + ([binary_raw] if binary_raw is not None else [])
+    cached = None if cfg.force else load_checkpoint(done, spec, mre_outputs)
     if not cached:
         build_consensus(tree_files, raw, supermre_bin=cfg.tools.supermre, threads=cfg.threads,
-                        stats_json=stats, edge_table=edges, strict_binary=cfg.strict_binary,
+                        stats_json=stats, edge_table=edges, binary_out=binary_raw,
+                        strict_binary=cfg.strict_binary,
                         collapse_exact=cfg.collapse_exact, collapse_proj=cfg.collapse_proj)
-        cached = save_checkpoint(done, spec, [raw, stats, edges])
+        cached = save_checkpoint(done, spec, mre_outputs)
     summary["supermre"] = read_json(stats)
     if not cfg.refit_branch_lengths:
         return raw, cached
@@ -230,7 +290,10 @@ def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
     meta = work / "refit.json"
     done = work / "refit.done.json"
     diag = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
-    spec = stage_spec("refit", [recorded_input(cached), file_record(trimmed_files[0])],
+    refit_inputs = [recorded_input(cached), file_record(trimmed_files[0])]
+    if binary_raw is not None and binary_raw.is_file():
+        refit_inputs.append(file_record(binary_raw))
+    spec = stage_spec("refit", refit_inputs,
                       cfg.tools.identity(cfg.tree_engine), transfer=diag, model=cfg.tree_model,
                       alphabet=alphabet, tree_gamma=cfg.tree_gamma, double_precision=cfg.double_precision,
                       threads=cfg.threads, tree_ext=cfg.tree_ext, gpus=parse_gpu_ids(cfg.gpus))
@@ -243,7 +306,9 @@ def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
     gpu_ids = parse_gpu_ids(cfg.gpus)
     result = refit_branch_lengths(
         raw, trimmed_files[0], refitted,
-        tree_bin=cfg.tools.require(cfg.tree_engine), model=cfg.tree_model, alphabet=alphabet,
+        tree_bin=cfg.tools.require(cfg.tree_engine),
+        binary_nwk=binary_raw,
+        model=cfg.tree_model, alphabet=alphabet,
         gamma=cfg.tree_gamma, double_precision=cfg.double_precision, threads=cfg.threads,
         ext=cfg.tree_ext, gpu_id=gpu_ids[0] if gpu_ids else None,
         diag_bin=cfg.tools.superphylo_diag, zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm, quiet=cfg.quiet,
@@ -257,21 +322,49 @@ def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
     return refitted, save_checkpoint(done, spec, outputs)
 
 
-def _analyze(cfg, tree_files, working_final, mapping, summary):
+def _resolve_working_outgroup(outgroup: List[str], mapping: Dict[str, str], qc: Optional[Dict]) -> List[str]:
+    """Translate user-supplied original outgroup leaf IDs to working tree leaf IDs."""
+    internal = {orig: clean for clean, orig in mapping.items()}
+    dup_to_rep: Dict[str, str] = {}
+    if qc and qc.get("dedup_map_tsv"):
+        dm_path = Path(qc["dedup_map_tsv"])
+        if dm_path.is_file():
+            with dm_path.open("r", encoding="utf-8", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    parts = line.rstrip("\r\n").split("\t")
+                    if len(parts) >= 2 and parts[0] and parts[1]:
+                        dup_to_rep[parts[1]] = parts[0]
+    resolved: List[str] = []
+    seen = set()
+    for orig in outgroup:
+        wid = internal.get(orig) or dup_to_rep.get(orig) or orig
+        if wid not in seen:
+            seen.add(wid)
+            resolved.append(wid)
+    return resolved
+
+
+def _analyze(cfg, tree_files, working_final, working_single, mapping, summary):
     out = cfg.output_dir
     cons_dir = out / "diagnostics" / "consensus"
     single_dir = out / "diagnostics" / "single_tree"
     if len(tree_files) >= 2:
         for key, target, directory, kind in (
             ("diagnostics_consensus", working_final, cons_dir, "ebc"),
-            ("diagnostics_single_tree", tree_files[0], single_dir, "sh"),
+            ("diagnostics_single_tree", working_single, single_dir, "sh"),
         ):
             summary[key] = run_diagnostics(target, tree_files, out_dir=directory, support_kind=kind,
                                            threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag)
             if mapping:
                 _restore_diagnostics(directory, mapping)
+        n_rep_leaves = summary.get("representative_sequences", summary["output_tree_leaves"])
         summary["itol"] = export_itol_annotations(cons_dir, out / "itol",
-                                                  n_leaves=summary["output_tree_leaves"], support_kind="ebc")
+                                                  n_leaves=n_rep_leaves, support_kind="ebc")
+        single_itol = export_itol_annotations(single_dir, out / "itol" / "single_tree",
+                                              n_leaves=n_rep_leaves, support_kind="sh")
+        if single_itol:
+            summary["itol_single_tree"] = single_itol
     if cfg.taxonomy_path:
         tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
         summary["taxonomy"] = evaluate_taxonomy_multi_rank(
@@ -318,8 +411,10 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
             raise ValueError(f"Expected an output directory: {directory}")
     archive_paths = []
     if cfg.force:
-        archive_paths = [out / name for name in ("diagnostics", "itol", "taxonomy", "report.md", "summary.json")]
-    targets = {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "report.md", "work/run_config.json")}
+        archive_paths = [out / name for name in ("diagnostics", "itol", "taxonomy", "report.md",
+                                                 "summary.json", "single_tree.nwk")]
+    targets = {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "single_tree.nwk",
+                                             "report.md", "work/run_config.json")}
     for src in inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else []):
         if not src.is_file() or not src.stat().st_size:
             raise ValueError(f"Missing or empty file: {src}")
@@ -344,6 +439,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         return summary
 
     if cfg.msa_inputs:
+        _validate_msa_inputs(inputs, zstd_bin=cfg.tools.zstd)
         alphabet = cfg.alphabet
         if alphabet == "auto":
             detected = {detect_msa_alphabet(path, zstd_bin=cfg.tools.zstd) for path in inputs}
@@ -401,6 +497,13 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
 
     log_progress("[5/6 SuperMRE] Checking consensus and branch lengths", quiet=cfg.quiet)
     working_final, parent = _consensus(cfg, tree_files, trimmed, alphabet, work, summary)
+    working_outgroup = (_resolve_working_outgroup(cfg.outgroup, mapping, summary.get("qc"))
+                        if cfg.outgroup else None)
+    if working_outgroup:
+        rooted_working = work / "consensus_rooted.nwk"
+        root_meta = root_tree_on_outgroup(working_final, working_outgroup, rooted_working)
+        working_final = rooted_working
+        summary["rooting"] = {**root_meta, "outgroup": list(cfg.outgroup)}
     final = out / "superphylo.nwk"
     if mapping:
         restored = restore_leaf_ids(working_final, Path(summary["qc"]["id_map_tsv"]), final)
@@ -409,6 +512,29 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         summary["restored_leaf_ids"] = restored
     else:
         shutil.copyfile(working_final, final)
+
+    working_single = tree_files[0]
+    if len(tree_files) >= 2:
+        if working_outgroup:
+            rooted_single = work / "single_tree_rooted.nwk"
+            try:
+                root_tree_on_outgroup(tree_files[0], working_outgroup, rooted_single)
+                working_single = rooted_single
+            except ValueError as exc:
+                log_warning(f"Could not root single-tree representative on --outgroup: {exc}", quiet=cfg.quiet)
+        single_out = out / "single_tree.nwk"
+        if mapping:
+            restore_leaf_ids(working_single, Path(summary["qc"]["id_map_tsv"]), single_out)
+        else:
+            shutil.copyfile(working_single, single_out)
+        summary["single_tree"] = str(single_out)
+
+    if cfg.restore_duplicates and summary.get("qc", {}).get("dedup_map_tsv"):
+        id_map_p = Path(summary["qc"]["id_map_tsv"]) if mapping else None
+        n_dups = restore_duplicate_leaves(final, Path(summary["qc"]["dedup_map_tsv"]), final, id_map_tsv=id_map_p)
+        summary["restored_duplicate_leaves"] = n_dups
+        summary["leaf_set"] = "all_restored"
+
     summary["output_tree"] = str(final)
     summary["support_kind"] = "ebc"
     summary["topology"] = inspect_tree(final)
@@ -417,8 +543,11 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
     if cfg.msa_inputs:
         summary.update(input_sequences=leaves, representative_sequences=leaves,
                        duplicate_sequences_removed=0, leaf_set="all")
-    if leaves != summary["representative_sequences"]:
-        raise RuntimeError(f"Expected {summary['representative_sequences']} output leaves, found {leaves}")
+    expected_leaves = (summary["input_sequences"]
+                       if summary.get("leaf_set") == "all_restored"
+                       else summary["representative_sequences"])
+    if leaves != expected_leaves:
+        raise RuntimeError(f"Expected {expected_leaves} output leaves, found {leaves}")
     if cfg.until == "supermre":
         return finish()
 
@@ -430,11 +559,14 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         sources.append(file_record(cfg.taxonomy_path))
     engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
     spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
-                      report_schema=2,
+                      report_schema=3, outgroup=cfg.outgroup,
+                      restore_duplicates=cfg.restore_duplicates,
                       refit=summary.get("refit", {}).get("status"), leaf_set=summary["leaf_set"])
     done = work / "analyze.done.json"
     summary_path = out / "summary.json"
     outputs = [summary_path, out / "report.md"]
+    if summary.get("single_tree"):
+        outputs.append(Path(summary["single_tree"]))
 
     def analysis_outputs():
         files = list(outputs)
@@ -446,7 +578,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         previous = read_json(summary_path)
         if previous.get("trimmed_files") == summary["trimmed_files"]:
             return previous
-    _analyze(cfg, tree_files, working_final, mapping, summary)
+    _analyze(cfg, tree_files, working_final, working_single, mapping, summary)
     finish()
     save_checkpoint(done, spec, analysis_outputs())
     return summary

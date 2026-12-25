@@ -37,12 +37,14 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--until <stage>` | `analyze` | Stop after stage: `qc`, `align`, `trim`, `tree`, `supermre`, `analyze` |
 | `--tax <tsv>` | none | Taxonomy TSV (2-column or multi-rank) for monophyly & shattered-clade anatomy |
 | `--sanitize-ids <mode>` | `auto` | Reversibly sanitize Newick-unsafe IDs (`auto`, `always`, `never`) |
-| `--dedup` | off | FASTA only. Keep the first member of each group as the only output leaf and write `work/qc/dedup_map.tsv`. At least four distinct sequences must remain. |
-| `--refit` | off (`on` in `accurate`) | Only binary consensus trees can be refitted. Multifurcations retain the original consensus and record a skipped refit. Use `--strict-binary` to disable collapse. |
+| `--dedup` | off | FASTA only. Keep one representative per identical sequence group and write `work/qc/dedup_map.tsv`. At least four distinct sequences must remain. |
+| `--restore-duplicates` | off | With `--dedup`, graft identical sequences back onto `superphylo.nwk` as zero-length sister tips. |
+| `--outgroup <ids>` | none | Comma-separated outgroup leaf ID(s) used to root output trees before diagnostics and iTOL export. |
+| `--refit` | off (`on` in `accurate`) | Fit ML branch lengths via `-nome -mllen`. For Proj20 multifurcating consensus trees, fits the pre-collapse binary MRE tree and restores the exact collapsed polytomies. |
 | `--model <name>` | `auto` | `auto` (`lg` for protein, `gtr` for nucleotide) or `lg`, `wag`, `jtt`, `gtr`, `jc` |
-| `--device` | `auto` | `gpu` requests CUDA. `cpu` selects `-ext NONE` and rejects `--gpus` |
+| `--device` | `auto` | `auto` uses CUDA per stage when GPU hardware and CUDA builds exist; `gpu` requires CUDA; `cpu` sets `-ext NONE` and rejects `--gpus` |
 | `--gpus` | none | Unique comma-separated nonnegative device IDs. Implies GPU mode |
-| `-t`, `--threads <int>` | `min(16, nproc)` | CPU threads per worker |
+| `-t`, `--threads <int>` | `min(16, nproc // workers)` | CPU threads per worker (divided across concurrent workers when omitted) |
 | `--workers N` | `1` | Positive worker count when no GPU list is given. Threads per worker must also be positive |
 | `--no-shm` | off | Disable `/dev/shm` staging for compressed MSAs |
 | `--engine <name>` | `superfasttree` | Use `superfasttree` for CPU or GPU inference, or `veryfasttree` for CPU inference |
@@ -67,7 +69,7 @@ Missing or empty inputs and invalid options use the normal error path.
 | `replicates`, `n_replicates` | Ordered list and length. FASTA entries have `name`, `perm` and `perturb`. Supplied alignments have `name` and `msa`. |
 | `until`, `stages`, `refit_if_binary` | Stages through the requested stop, before checkpoint reuse. Supplied MSAs skip QC and alignment. Refit is conditional on a binary consensus. |
 | `filter_columns` | Whether the plan includes column filtering. At `--max-gap 1`, FASTA runs still copy and checkpoint the alignments in the trim stage. Supplied MSAs bypass this stage. |
-| `requested_device`, `effective_device` | Explicit CPU/GPU selection, or `auto` when SuperFastTree dispatch depends on its build and hardware. Automatic alignment uses CPU. |
+| `requested_device`, `effective_device`, `msa_device`, `tree_device` | Overall and per-stage CPU/GPU selection, or `auto` when hardware/build dispatch is deferred until live execution. |
 | `effective_workers`, `threads`, `worker_threads_total` | Concurrent alignment or tree workers, threads per worker and their product. A GPU list sets the worker limit. The replicate count caps it. |
 | `tools`, `probes` | Discovered paths and file permission checks (`executable`). `version` and `gpu` remain `null`. Use `check` for live probes. |
 
@@ -104,21 +106,26 @@ Analyze a Newick tree, optionally with replicate trees, a reference or a taxonom
 ## 2. `bin/supermre` (Standalone C++17 Consensus Engine)
 
 ```bash
+./bin/supermre [options] -o out.nwk tree1.nwk [tree2.nwk ... | @trees.list]
 ./bin/supermre [options] out.nwk tree1.nwk [tree2.nwk ... | @trees.list]
 ```
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
+| `-o`, `--out <nwk>` | *(positional 1st arg)* | Output consensus Newick path (recommended; protects against wildcard overwrites) |
+| `--binary-out <nwk>` | none | Also write the pre-collapse strictly binary MRE consensus tree |
 | `--collapse-proj <float>` | `0.20` | Projection support threshold for unsupported collapse (`0` disables) |
 | `--collapse-exact <int>` | `1` | Max exact replicate count eligible for collapse |
 | `--strict-binary` | off | Disable collapse; output strictly binary (`N - 3` splits) tree |
+| `--no-branch-lengths` | off | Omit median replicate branch lengths from output Newick |
+| `--force` | off | Allow positional output path to overwrite an existing Newick file |
 | `--edge-table <tsv>` | none | Write per-edge exact EBC & landmark projection table |
 | `-l`, `--list <file>` | none | Read replicate tree paths from a text file (one path per line; `#` comments ignored) |
 | `-t`, `--threads <int>` | OpenMP default | Number of OpenMP threads |
 | `-v`, `--version` | — | Print `supermre 1.0.0` and exit |
 | `-h`, `--help` | — | Print usage summary and exit |
 
-**Stdout**: Single-line JSON summary (`n_leaves`, `n_trees`, `mrc_splits`, `mre_splits`, `collapsed_splits`, `strict_binary`, `collapse_exact`, `collapse_proj`, `projection_rounds`, `elapsed_s`).
+**Stdout**: Single-line JSON summary (`n_leaves`, `n_trees`, `mrc_splits`, `mre_splits`, `collapsed_splits`, `strict_binary`, `collapse_exact`, `collapse_proj`, `projection_rounds`, `has_branch_lengths`, `elapsed_s`).
 
 ---
 

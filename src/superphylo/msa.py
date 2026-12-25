@@ -18,7 +18,7 @@ def msa_spec(source: dict, rep: ReplicateSpec, cfg: RunConfig, alphabet: str) ->
                       msa_mode=cfg.msa_mode, alphabet=alphabet, requested_alphabet=cfg.alphabet,
                       perm=rep.perm, perturb=rep.perturb,
                       threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus),
-                      gpu=bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA")
+                      gpu=cfg.resolve_msa_device(probe=True) == "gpu")
 
 
 def run_msa_ensemble(
@@ -31,7 +31,7 @@ def run_msa_ensemble(
     alphabet: Optional[str] = None,
 ) -> List[Path]:
     """Generate stratified perturbation MSAs using external SuperMUSCLE."""
-    request_gpu = bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA"
+    request_gpu = cfg.resolve_msa_device(probe=True) == "gpu"
     binary = cfg.tools.require("supermuscle", gpu=request_gpu)
     alphabet = alphabet or cfg.alphabet
     source = file_record(input_fasta)
@@ -91,7 +91,14 @@ def run_msa_ensemble(
             if gpu_id is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu_id
 
-            res = run_command(cmd, env=env, check=True, log_file=log_dir / f"{rep.name}.log")
+            res = run_command(
+                cmd,
+                env=env,
+                check=True,
+                log_file=log_dir / f"{rep.name}.log",
+                label=f"[2/6 MSA] {rep.name}",
+                quiet=cfg.quiet,
+            )
             tmp_afa.replace(out_afa)
             save_checkpoint(
                 done_json, spec, [out_afa],

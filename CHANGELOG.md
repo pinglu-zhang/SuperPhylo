@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `--device auto` now automatically enables CUDA for `SuperMUSCLE` as well as `SuperFastTree` when visible NVIDIA GPUs and CUDA builds are present, logging per-stage device assignments (`msa=...`, `tree=...`).
+- `supermre` adds `-o`/`--out`, positional overwrite protection against wildcard mistakes (`supermre *.nwk`), `--binary-out`, and root-invariant median replicate branch lengths (`--no-branch-lengths` to omit).
+- `superphylo run --refit` (and `--preset accurate`) now supports `Proj20` multifurcating consensus trees by fitting ML branch lengths on the pre-collapse binary MRE tree and contracting the exact collapsed edges back while preserving EBC supports.
+- Added `--restore-duplicates` (re-grafts deduplicated identical sequences as zero-length sister tips), `--outgroup` rooting, upfront `--msa` header consistency/Newick-ID validation, periodic heartbeats with live log paths for long tasks (`SUPERPHYLO_HEARTBEAT_S`), worker-aware default thread division, ID-restored `single_tree.nwk` + `itol/single_tree/` exports, `LCA Leaf Pair` column in `report.md`, and a warning when `analyze` runs default `--support-kind sh` on consensus EBC labels.
 - Added `superphylo run --dry-run` to print the input paths, replicate schedule, stages, tool paths and thread budget as JSON.
 - Added `support_kind` to the top level of consensus and `superphylo analyze` summaries. Reports describe transfer frequencies and keep reference comparisons separate.
 - `run` checks that `--max-gap` lies in [0, 1] and rejects GPU tree inference with `--engine veryfasttree` before starting work.

@@ -158,7 +158,14 @@ def run_tree_ensemble(
                 if gpu_id is not None:
                     env["CUDA_VISIBLE_DEVICES"] = gpu_id
 
-                res = run_command(cmd, env=env, check=True, log_file=log_dir / f"{stem}.log")
+                res = run_command(
+                    cmd,
+                    env=env,
+                    check=True,
+                    log_file=log_dir / f"{stem}.log",
+                    label=f"[4/6 Tree] {stem}",
+                    quiet=cfg.quiet,
+                )
             tmp_nwk.replace(out_nwk)
             save_checkpoint(
                 done_json, spec, [out_nwk],

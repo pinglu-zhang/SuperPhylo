@@ -149,6 +149,16 @@ def parse_native_json(stdout: str) -> Dict:
     return data
 
 
+def _heartbeat_interval(explicit: Optional[float]) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("SUPERPHYLO_HEARTBEAT_S", "60")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 60.0
+
+
 def run_command(
     cmd: List[str],
     *,
@@ -156,39 +166,68 @@ def run_command(
     cwd: Optional[Path] = None,
     check: bool = True,
     log_file: Optional[Path] = None,
+    label: Optional[str] = None,
+    quiet: bool = False,
+    heartbeat_seconds: Optional[float] = None,
 ) -> CommandResult:
     """Return native JSON in full. Logged engines return only bounded output tails."""
     t0 = time.monotonic()
     if log_file is None:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", env=env, cwd=cwd, check=False)
+        returncode = proc.returncode
         stdout, stderr = proc.stdout, proc.stderr
     else:
         log_file.parent.mkdir(parents=True, exist_ok=True)
+        hb = 0.0 if quiet else _heartbeat_interval(heartbeat_seconds)
         with log_file.open("w+b", buffering=0) as log, tempfile.TemporaryFile() as out:
             log.write(f"$ {' '.join(cmd)}\n--- STDERR ---\n".encode())
             start = log.tell()
             try:
-                proc = subprocess.run(cmd, stdout=out, stderr=log, env=env, cwd=cwd, check=False)
+                child = subprocess.Popen(cmd, stdout=out, stderr=log, env=env, cwd=cwd)
             except OSError as exc:
                 raise RuntimeError(f"Cannot start {cmd[0]} (log: {log_file}): {exc}") from exc
+            try:
+                if hb > 0:
+                    while True:
+                        try:
+                            returncode = child.wait(timeout=hb)
+                            break
+                        except subprocess.TimeoutExpired:
+                            elapsed = int(time.monotonic() - t0)
+                            tag = label or Path(cmd[0]).name
+                            log_progress(
+                                f"Still running {tag} ({elapsed}s elapsed; live log: {log_file})",
+                                quiet=quiet,
+                            )
+                else:
+                    returncode = child.wait()
+            except BaseException:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                raise
             stderr = _tail(log, start)
             stdout = _tail(out)
             if out.tell():
                 log.write(b"\n--- STDOUT ---\n")
                 out.seek(0)
                 shutil.copyfileobj(out, log, length=1 << 20)
-            log.write(f"\nexit_code={proc.returncode} wall_seconds={time.monotonic()-t0:.3f}\n".encode())
+            log.write(f"\nexit_code={returncode} wall_seconds={time.monotonic()-t0:.3f}\n".encode())
 
-    if check and proc.returncode:
+    if check and returncode:
         note = f" (full log: {log_file})" if log_file is not None else ""
-        message = f"{cmd[0]} exited with code {proc.returncode}{note}"
-        for label, output in (("stderr", stderr), ("stdout", stdout)):
+        message = f"{cmd[0]} exited with code {returncode}{note}"
+        for stream_name, output in (("stderr", stderr), ("stdout", stdout)):
             tail = "\n".join(output[-16384:].strip().splitlines()[-25:])
             if tail:
-                message += f"\n--- {label} tail ---\n{tail}"
+                message += f"\n--- {stream_name} tail ---\n{tail}"
         raise RuntimeError(message)
-    return CommandResult(proc.returncode, time.monotonic() - t0, stdout, stderr)
+    return CommandResult(returncode, time.monotonic() - t0, stdout, stderr)
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:

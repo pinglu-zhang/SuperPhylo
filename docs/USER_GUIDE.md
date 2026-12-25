@@ -38,9 +38,11 @@ For FASTA input, `-k` sets a positive replicate count. `fast` takes the first ni
 
 ### Branch-length refitting
 
-`--refit` and `--preset accurate` check the actual unrooted consensus topology. Proj20 may leave multifurcations. In that case SuperPhylo preserves the consensus, warns on stderr and records `refit.status = "skipped"` with the reason in `summary.json` and `report.md`. Use `--strict-binary` to disable collapse if you require a binary tree. The pipeline never resolves multifurcations during refitting.
+When replicate trees include branch lengths, `supermre` writes median replicate branch lengths directly onto `superphylo.nwk` (omit with `--no-branch-lengths` in standalone `supermre`).
 
-For binary trees the engine log is `work/logs/refit.log`. SuperPhylo requires identical leaf sets, zero normalized RF distance and a matched EBC support for every internal edge before using the refitted tree.
+`--refit` and `--preset accurate` optimize full ML branch lengths with `SuperFastTree -nome -mllen` while preserving `Proj20` multifurcations: when `Proj20` collapses unsupported splits, `supermre --binary-out` saves the pre-collapse binary MRE tree, ML branch lengths are fitted on that binary topology, and the exact collapsed edges are contracted back while transferring EBC supports onto every surviving split.
+
+The engine log is saved in `work/logs/refit.log`. SuperPhylo requires identical leaf sets, zero normalized RF distance and a matched EBC support for every surviving internal edge before using the refitted tree.
 
 ```bash
 # Default balanced run (K=25, auto protein/DNA detection, auto CPU/GPU)
@@ -87,9 +89,9 @@ superphylo run -i seqs.fa -o out_dir --device gpu --gpus 0 -t 16
 # CPU-only mode with 4 concurrent replicate workers × 16 threads each (64 threads total)
 superphylo run -i seqs.fa -o out_dir --device cpu --workers 4 -t 16
 ```
-`--device cpu` rejects `--gpus` and sets `-ext NONE` on the tree engine. `--device gpu` or a GPU list requires CUDA builds. In automatic mode without a list, SuperMUSCLE uses CPU and the tree engine chooses its backend. See the engine logs for actual dispatch and fallback.
+`--device cpu` rejects `--gpus` and sets `-ext NONE` on the tree engine. `--device gpu` or a GPU list requires CUDA builds. In automatic mode (`--device auto`) without a GPU list, SuperPhylo detects visible NVIDIA GPUs and enables CUDA for each stage whose executable supports CUDA (`SuperMUSCLE` and `SuperFastTree`), falling back to CPU per stage otherwise.
 
-`work/run_config.json` records `requested_device`, `effective_device`, `effective_workers`, `threads` and `worker_threads_total`. The total is a scheduling budget for concurrent alignment or tree workers. OpenMP may cap actual thread counts. Threads and workers must be positive.
+`work/run_config.json` records `requested_device`, `effective_device`, `msa_device`, `tree_device`, `effective_workers`, `threads` and `worker_threads_total`. When `-t/--threads` is omitted, SuperPhylo divides available cores across concurrent workers (`min(16, nproc // workers)`) to avoid oversubscription. OpenMP may cap actual thread counts. Threads and workers must be positive.
 
 Choose a worker count that fits available memory. Measure peak usage with one worker before increasing concurrency.
 
@@ -107,7 +109,7 @@ superphylo run --msa work_msa/rep_*.afa.zst -o out_dir --gpus 0,1
 superphylo run --msa path/to/msas_dir/ -o out_dir --gpus 0,1
 ```
 
-Each file supplies one replicate. Directories are scanned in sorted order for `.afa`, `.fa`, `.fasta`, `.aln`, `.faa` and `.fna`, including `.gz` or `.zst` compression. The ordered paths and count are recorded in `work/run_config.json`. Use unique filename stems across directories and formats. All inputs must have the same unique, Newick-safe IDs.
+Each file supplies one replicate. Directories are scanned in sorted order for `.afa`, `.fa`, `.fasta`, `.aln`, `.faa` and `.fna`, including `.gz` or `.zst` compression. The ordered paths and count are recorded in `work/run_config.json`. Use unique filename stems across directories and formats. Before launching trimming or tree inference, SuperPhylo scans all supplied MSA headers to verify unique, Newick-safe IDs and identical sequence ID sets across replicates.
 
 `--msa` skips QC and alignment. Omit `-k`, `--dedup` and `--sanitize-ids`. The stops `--until qc` and `--until align` are invalid. By default the pipeline trims into `work/msa/trimmed/`. Use `--max-gap 1.0` to pass the alignments through unchanged. In both cases `--until trim` records `trimmed_files` and stops before inference.
 
@@ -123,9 +125,11 @@ Each file supplies one replicate. Directories are scanned in sorted order for `.
 - **Reversible Newick ID Sanitization (`--sanitize-ids auto`, default)**:
   - The first whitespace-delimited token after `>` is the ID. Empty headers, duplicate IDs, empty or all-gap records and fewer than four distinct sequences fail QC. Choose `auto` or `always` for Newick punctuation in IDs.
   - With `--sanitize-ids auto`, the pipeline records unsafe ID mappings in `work/qc/id_map.tsv`. It restores the recorded IDs of retained leaves in `superphylo.nwk` with Newick quoting as needed. Header descriptions are excluded.
-- **Exact-Sequence Deduplication (`--dedup`)**:
-  - Only the first member of each group of identical sequences appears in the tree. Removed members are never reinserted. `work/qc/dedup_map.tsv` links every member to its representative. The report and summary show input, representative, removed and output leaf counts.
-  - Use original IDs in `--tax`. The pipeline maps them to working IDs for all replicate trees. Diagnostic tables and iTOL annotations use the final leaf IDs.
+- **Exact-Sequence Deduplication (`--dedup` and `--restore-duplicates`)**:
+  - By default, `--dedup` retains only the first member of each group of identical sequences as a tree leaf and writes `work/qc/dedup_map.tsv`. Add `--restore-duplicates` to graft identical sequences back onto `superphylo.nwk` as zero-length sister tips after consensus construction.
+  - Use original IDs in `--tax`. The pipeline maps them to working IDs for all replicate trees. Diagnostic tables and iTOL annotations use the final representative leaf IDs.
+- **Outgroup Rooting (`--outgroup`)**:
+  - Pass comma-separated leaf IDs (e.g. `--outgroup TaxonA` or `--outgroup TaxonA,TaxonB`) to root `superphylo.nwk` (and `single_tree.nwk` when monophyletic) before diagnostics and iTOL export, keeping unrooted splits and branch lengths intact.
 - **Streaming Gap Trimming (`--max-gap 0.90`, default)**:
   - Use a fraction in [0, 1]. The native `superphylo-diag trim` command reads the alignment twice and retains columns with at most 90% gaps by default.
 - **`/dev/shm` Staging (`--no-shm` to disable)**:
@@ -153,16 +157,18 @@ This layout shows a complete FASTA run with at least two replicate trees. `--msa
 
 ```text
 <out_dir>/
-├── superphylo.nwk                  # Final SuperMRE consensus tree (retained sequence IDs and EBC labels)
+├── superphylo.nwk                  # Final SuperMRE consensus tree (retained sequence IDs, branch lengths & EBC labels)
+├── single_tree.nwk                 # Single-tree representative (first replicate with restored leaf IDs & SH supports)
 ├── summary.json                    # Machine-readable QC, consensus, diagnostics, taxonomy & timing summary
-├── report.md                       # Markdown diagnostic report
+├── report.md                       # Markdown diagnostic report (with LCA leaf pairs for Red-SH splits)
 ├── diagnostics/
 │   ├── consensus/                  # EBC labels, no independent SH support
 │   └── single_tree/                # SH-like supports from the first ML tree
 ├── itol/
-│   ├── itol_traffic_light.txt      # iTOL v5 TREE_COLORS branch-color overlay
+│   ├── itol_traffic_light.txt      # iTOL v5 TREE_COLORS branch-color overlay for superphylo.nwk
 │   ├── itol_ebc_labels.txt         # Optional, for eligible branches
-│   └── itol_rogue_bars.txt         # Optional, when transfers were attributed
+│   ├── itol_rogue_bars.txt         # Optional, when transfers were attributed
+│   └── single_tree/                # iTOL v5 GOLD & RED_SH overlays for single_tree.nwk
 ├── taxonomy/                       # Created when --tax is supplied
 │   └── taxonomy_<rank>.tsv         # Per-taxon F1, ensemble monophyly & shattered-clade anatomy
 └── work/
