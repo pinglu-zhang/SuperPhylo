@@ -1,6 +1,8 @@
 # SuperPhylo
 
 [![CI](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml/badge.svg)](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml)
+[![Conda](https://img.shields.io/conda/vn/malab/superphylo.svg)](https://anaconda.org/malab/superphylo)
+[![Docker](https://img.shields.io/docker/v/pingluzhang/superphylo?label=docker&sort=semver)](https://hub.docker.com/r/pingluzhang/superphylo)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 SuperPhylo 1.0.0 builds perturbation-ensemble phylogenetic consensus trees from
@@ -27,7 +29,34 @@ The Python 3.9+ CLI uses only the standard library. The native C++17+OpenMP comm
 
 ## Quick Start
 
-### 1. Build and Install
+### 1. Install via Conda or Docker (Recommended — All-in-One)
+
+Installing via Conda or Docker bundles the entire toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Linux x86_64 packages target `glibc >= 2.17` (CentOS 7+ / Ubuntu 16.04+ / HPC clusters) and `x86-64-v3`, with CUDA 12 support covering NVIDIA Volta (`sm_70`) through Blackwell (`sm_120`).
+
+```bash
+# Conda (Python >= 3.9; auto-selects CUDA 12 on GPU hosts, or pure CPU on CPU-only hosts)
+conda create -n superphylo -c malab -c conda-forge superphylo
+conda activate superphylo
+superphylo check --strict
+```
+
+```bash
+# Docker — All-in-one CPU image
+docker pull pingluzhang/superphylo:1.0.0
+docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --device cpu
+
+# Docker — All-in-one CPU + CUDA 12.8 image
+docker pull pingluzhang/superphylo:1.0.0-cuda
+docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0-cuda \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpus 0
+
+# Singularity / Apptainer (HPC clusters)
+singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
+  superphylo check --strict
+```
+
+### 2. Build from Source
 
 - **Consensus & diagnostics only (`supermre` / `superphylo analyze`)**: Requires **GCC 11+** (C++17 floating-point `std::from_chars` and OpenMP) and **Python 3.9+**.
 - **Full sequence-to-tree pipeline (`superphylo run`)**: Also install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree); see the step-by-step [three-repository installation guide](docs/INSTALLATION.md#install-all-three-repositories).
@@ -47,7 +76,7 @@ pip install -e .
 superphylo check
 ```
 
-### 2. Example Using 20 Taxa (No External Engines Required)
+### 3. Example Using 20 Taxa (No External Engines Required)
 
 The bundled [20-taxon example](examples/toy_20seq/README.md) includes six replicate trees so you can test `supermre` and `superphylo analyze` immediately:
 
@@ -68,7 +97,7 @@ cat /tmp/toy_demo_out/report.md
 cat /tmp/toy_demo_out/diagnostics/rogue_taxa.tsv
 ```
 
-### 3. Common Workflows
+### 4. Common Workflows
 
 ```bash
 # Preview the execution plan without writing files or launching tools
