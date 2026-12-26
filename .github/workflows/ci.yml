@@ -33,9 +33,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.11"]
-    name: Linux x86_64 (C++17, Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+    name: Linux x86_64 (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
