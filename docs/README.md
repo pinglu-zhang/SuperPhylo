@@ -6,13 +6,13 @@ SuperPhylo 1.0.0 combines replicate trees, compares branch support and reports e
 
 | Guide | What you will learn |
 | :--- | :--- |
-| [INSTALLATION.md](INSTALLATION.md) | Building native C++17 engines (`supermre`, `superphylo-diag`), installing the Python package, connecting `SuperMUSCLE` / `SuperFastTree`, Docker, and `superphylo check` |
+| [INSTALLATION.md](INSTALLATION.md) | All-in-one Conda/Docker install, building native C++17 engines (`supermre`, `superphylo-diag`), connecting `SuperMUSCLE` / `SuperFastTree`, and `superphylo check` |
 | [USER_GUIDE.md](USER_GUIDE.md) | Running `superphylo run` from FASTA or existing MSAs, presets (`fast` / `balanced` / `accurate`), multi-GPU scheduling, resumable checkpoints, and output layouts |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Depth-stratified EBC vs. SH traffic lights, `Perturbation-TBE` rogue-taxon attribution, `SuperMRE Proj20`, multi-rank taxonomy anatomy, convergence curves, and iTOL v5 export |
 | [CLI_REFERENCE.md](CLI_REFERENCE.md) | Complete CLI flags, defaults, JSON outputs, and TSV schemas for `superphylo`, `supermre`, and `superphylo-diag` |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Fixing missing engine paths, `:start-end` Newick ID truncation, `/dev/shm` sizing, OOM / thread tuning, portable CPU builds, and FAQ |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Internal 6-stage pipeline architecture, native C++17 kernel design, and module layout |
-| [VALIDATION.md](VALIDATION.md) | Version requirements, historical measurements and release checks |
+| [VALIDATION.md](VALIDATION.md) | Compatibility matrix, unit tests, and three-repository release checks |
 
 ## Example using 20 taxa
 

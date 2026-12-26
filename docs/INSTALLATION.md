@@ -1,171 +1,98 @@
 # Installation Guide
 
-The Python 3.9+ package uses the standard library. Consensus and convergence require `supermre`. Native transfer diagnostics require `superphylo-diag`. The Python fallback reports unavailable metrics. A full FASTA run also needs SuperMUSCLE and a tree engine. Reading `.zst` files requires the zstd CLI.
-
-The default SuperPhylo Make and CMake builds use the compiler’s target. `PORTABLE=1` or `-DPORTABLE=ON` adds `-march=x86-64-v3`, which requires a compatible CPU.
+SuperPhylo 1.0.0 can be installed as an all-in-one bundle via **Conda** or **Docker** (recommended), or built from source with `make` and `pip`.
 
 ---
 
-## 1. Prerequisites
+## 1. All-in-One Installation via Conda or Docker (Recommended)
+
+Both Conda and Docker bundle the complete toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Linux x86_64 packages target `glibc >= 2.17` (CentOS 7+ / Ubuntu 16.04+ / modern HPC clusters) and `x86-64-v3`, with CUDA 12 builds covering NVIDIA Volta (`sm_70`) through Blackwell (`sm_120`).
+
+### Conda (Python ≥ 3.9)
+
+```bash
+# Auto-selects CUDA 12 engines on NVIDIA GPU hosts, or pure CPU on CPU-only hosts
+conda create -n superphylo -c malab -c conda-forge superphylo
+conda activate superphylo
+superphylo check --strict
+```
+
+### Docker & Singularity / Apptainer
+
+```bash
+# All-in-one CPU image
+docker pull pingluzhang/superphylo:1.0.0
+docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --device cpu
+
+# All-in-one CPU + CUDA 12.8 image
+docker pull pingluzhang/superphylo:1.0.0-cuda
+docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0-cuda \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpus 0
+
+# Singularity / Apptainer on HPC clusters
+singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
+  superphylo check --strict
+```
+
+---
+
+## 2. Building from Source
+
+### Prerequisites
 
 | Component | Minimum Requirement | Notes |
 | :--- | :--- | :--- |
-| OS | Linux x86_64 (or WSL2 / macOS with OpenMP) | Linux recommended for large-scale `/dev/shm` & multi-GPU runs |
-| C++ compiler | C++17, OpenMP and floating-point `std::from_chars` | Use [GCC 11+](https://gcc.gnu.org/gcc-11/changes.html) with libstdc++ or a toolchain providing the same overloads |
-| Python | Python 3.9+ | No third-party runtime packages for the CLI |
-| Compression (optional) | `zstd` CLI | Required for reading `.zst` inputs |
-| Alignment engine (for `run`) | [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) v1.0.0+ | Generates stratified perturbation MSA ensembles |
-| Tree engine (for `run`) | [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) v1.0.0+ or `VeryFastTree` | Infers replicate ML trees & optional `-nome -mllen` branch-length refit |
+| OS | Linux x86_64 (or WSL2 / macOS with OpenMP) | Linux recommended for `/dev/shm` staging & multi-GPU runs |
+| C++ compiler | C++17, OpenMP, floating-point `std::from_chars` | GCC 11+ with libstdc++ |
+| Python | Python 3.9+ | Uses only the Python standard library at runtime |
+| Compression *(optional)* | `zstd` CLI | Required for reading `.zst` inputs |
+| Alignment engine *(for `run`)* | [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) 1.0.0+ | Generates stratified perturbation MSA ensembles |
+| Tree engine *(for `run`)* | [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) 1.0.0+ or `VeryFastTree` | Infers replicate ML trees & optional `-nome -mllen` refit |
 
----
-
-## 2. Building Native C++17 Engines
-
-### Option A: `make` (Recommended)
+### Build Native Engines & Install Python CLI
 
 ```bash
 git clone https://github.com/pinglu-zhang/SuperPhylo.git
 cd SuperPhylo
 
-# Compiler default target
+# Build bin/supermre and bin/superphylo-diag (use PORTABLE=1 for -march=x86-64-v3)
 make
+make install PREFIX="$HOME/.local"
 
-# Or portable x86-64-v3 build for clusters, containers, and heterogeneous nodes
-# make PORTABLE=1
-```
-
-This builds `bin/supermre` and `bin/superphylo-diag`. To install them into a system or user prefix:
-
-```bash
-make install PREFIX=/usr/local          # system-wide
-# or:
-make install PREFIX="$HOME/.local"      # user-local (~/.local/bin)
-```
-
-### Option B: `CMake`
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-# Add -DPORTABLE=ON for portable x86-64-v3 binaries:
-# cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON
-cmake --build build -j
-```
-
-Binaries are placed in `bin/supermre` and `bin/superphylo-diag`. To install via CMake:
-
-```bash
-cmake --install build --prefix /usr/local
-```
-
----
-
-## 3. Installing the Python Package
-
-```bash
-# Editable install (recommended when developing or tracking git main)
+# Install Python CLI
 pip install -e .
 
-# Standard install
-# pip install .
-```
-
-Verify installation:
-
-```bash
 superphylo --version
-./bin/supermre --version
-./bin/superphylo-diag --version
-```
-
-All three binaries report **`1.0.0`**.
-
----
-
-## 4. Connecting External Engines (`SuperMUSCLE` & `SuperFastTree`)
-
-SuperPhylo discovers external tools automatically in this priority order:
-
-1. **Explicit environment variable** (highest priority)
-2. Local `bin/` and sibling builds at `../muscle/bin/supermuscle`, `../muscle/bin/muscle` or `../SuperFastTree/build-cpu/superfasttree`
-3. **System `PATH`**
-
-| Tool | Environment Variable | `PATH` Binary Names | Sibling Repo Auto-Detect |
-| :--- | :--- | :--- | :--- |
-| SuperMUSCLE | `SUPERPHYLO_SUPERMUSCLE` | `supermuscle`, `muscle` | `../muscle/bin/supermuscle` or `../muscle/bin/muscle` |
-| SuperFastTree | `SUPERPHYLO_SUPERFASTTREE` | `superfasttree` | `../SuperFastTree/build-cpu/superfasttree` |
-| VeryFastTree | `SUPERPHYLO_VERYFASTTREE` | `VeryFastTree`, `veryfasttree` | — |
-| SuperMRE | `SUPERPHYLO_SUPERMRE` | `supermre` | `./bin/supermre` |
-| Diagnostic kernel | `SUPERPHYLO_DIAG` | `superphylo-diag` | `./bin/superphylo-diag` |
-| zstd | `SUPERPHYLO_ZSTD` | `zstd` | — |
-
-Example environment configuration in `~/.bashrc`:
-
-```bash
-export SUPERPHYLO_SUPERMUSCLE=/opt/SuperMUSCLE/bin/supermuscle
-export SUPERPHYLO_SUPERFASTTREE=/opt/SuperFastTree/build-cpu/superfasttree
+supermre --version
+superphylo-diag --version
 ```
 
 ---
 
-## 5. Verifying Readiness (`superphylo check`)
+## 3. Connecting External Engines (`SuperMUSCLE` & `SuperFastTree`)
 
-Run `superphylo check` to inspect tool discovery, CPU threads, and NVIDIA GPUs:
+When installing from source, SuperPhylo discovers tools in this priority order:
+1. Explicit environment variable (`SUPERPHYLO_*`)
+2. Local `./bin/` and sibling build directories (`../muscle/bin/supermuscle`, `../SuperFastTree/build-cpu/superfasttree`)
+3. System `PATH`
 
-```bash
-superphylo check
-```
+| Tool | Environment Variable | `PATH` Binary Names |
+| :--- | :--- | :--- |
+| SuperMUSCLE | `SUPERPHYLO_SUPERMUSCLE` | `supermuscle`, `muscle` |
+| SuperFastTree | `SUPERPHYLO_SUPERFASTTREE` | `superfasttree` |
+| VeryFastTree | `SUPERPHYLO_VERYFASTTREE` | `VeryFastTree`, `veryfasttree` |
+| SuperMRE | `SUPERPHYLO_SUPERMRE` | `supermre` |
+| Diagnostic kernel | `SUPERPHYLO_DIAG` | `superphylo-diag` |
+| zstd | `SUPERPHYLO_ZSTD` | `zstd` |
 
-Example output (selected fields)
-
-```json
-{
-  "superphylo_version": "1.0.0",
-  "ready_core": true,
-  "ready_end_to_end": true,
-  "tools": {
-    "supermuscle": "/opt/SuperMUSCLE/bin/muscle",
-    "superfasttree": "/opt/SuperFastTree/build-cpu/superfasttree",
-    "veryfasttree": null,
-    "supermre": "/path/to/SuperPhylo/bin/supermre",
-    "superphylo_diag": "/path/to/SuperPhylo/bin/superphylo-diag",
-    "zstd": "/usr/bin/zstd"
-  },
-  "install_hints": {},
-  "hardware": {
-    "cpu_threads": 64,
-    "gpu_count": 2,
-    "gpus": [
-      "NVIDIA A100-SXM4-80GB, 81920 MiB",
-      "NVIDIA A100-SXM4-80GB, 81920 MiB"
-    ]
-  }
-}
-```
-
-- `ready_core` checks the identities and versions of both native SuperPhylo kernels.
-- `ready_end_to_end` adds SuperMUSCLE and the selected tree engine. `check --strict` fails on missing required tools or invalid environment overrides. Check `ready_gpu` separately for CUDA.
-- See `install_hints` for missing programs and invalid overrides.
+Verify tool discovery, CPU quota, and GPU readiness with `superphylo check` (or `superphylo check --strict` to exit non-zero if a required tool is missing).
 
 ---
 
-## 6. Docker Installation
+## 4. Install All Three Repositories from Source
 
-SuperPhylo includes a portable multi-stage `Dockerfile` containing `supermre`, `superphylo-diag`, `zstd`, and the `superphylo` CLI:
-
-```bash
-docker build -t superphylo:1.0.0 .
-
-# Check installation inside container
-docker run --rm superphylo:1.0.0 check
-
-# Run diagnostics on local data mounted at /data
-docker run --rm -v "$PWD:/data" superphylo:1.0.0 \
-  analyze --tree /data/rep_0.nwk --replicates /data/trees/*.nwk -o /data/out
-```
-
-## Install all three repositories
-
-Start in an empty directory on Linux x86-64 with Git, GNU Make, GNU patch, CMake, GCC 11+ with OpenMP and Python 3.9+ with venv. SuperPhylo uses C++17 with [floating-point `std::from_chars`](https://gcc.gnu.org/gcc-11/changes.html). The tree engine itself uses C++11. These independent clones build CPU executables for the current host.
+To compile the full CPU suite from source into `$HOME/.local`:
 
 ```bash
 PREFIX="$HOME/.local"
@@ -173,23 +100,15 @@ git clone https://github.com/pinglu-zhang/SuperMUSCLE.git muscle
 git clone https://github.com/pinglu-zhang/SuperFastTree.git SuperFastTree
 git clone https://github.com/pinglu-zhang/SuperPhylo.git SuperPhylo
 
-make -C muscle -j"$(nproc)" CPU_ONLY=1
-make -C muscle install PREFIX="$PREFIX"
+make -C muscle -j"$(nproc)" CPU_ONLY=1 && make -C muscle install PREFIX="$PREFIX"
 cmake -S SuperFastTree -B SuperFastTree/build-cpu -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=OFF
-cmake --build SuperFastTree/build-cpu --parallel "$(nproc)"
-cmake --install SuperFastTree/build-cpu --prefix "$PREFIX"
-make -C SuperPhylo -j"$(nproc)"
-make -C SuperPhylo install PREFIX="$PREFIX"
+cmake --build SuperFastTree/build-cpu -j"$(nproc)" && cmake --install SuperFastTree/build-cpu --prefix "$PREFIX"
+make -C SuperPhylo -j"$(nproc)" && make -C SuperPhylo install PREFIX="$PREFIX"
 
 python3 -m venv "$PREFIX/share/superphylo/venv"
 "$PREFIX/share/superphylo/venv/bin/python" -m pip install ./SuperPhylo
 export PATH="$PREFIX/share/superphylo/venv/bin:$PREFIX/bin:$PATH"
-supermuscle --version
-superfasttree --version
-supermre --version
-superphylo-diag --version
-superphylo --version
 superphylo check --strict
 ```
 
-Keep both PATH entries in future shells. `check --strict` verifies the required executable identities. Inspect `ready_gpu` separately for CUDA. To test the three source trees together on an x86-64-v3 host, run `bash SuperPhylo/tests/verify_release.sh cpu` from the parent directory.
+For CUDA source builds, omit `CPU_ONLY=1` in `SuperMUSCLE` and pass `-DUSE_CUDA=ON` to `SuperFastTree`.

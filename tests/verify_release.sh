@@ -56,14 +56,8 @@ make -C "$phy" -j"$jobs" BIN_DIR="$work/phy-bin" PORTABLE=1 \
 make -C "$phy" install BIN_DIR="$work/phy-bin" PREFIX="$work/phy-prefix"
 export SUPERPHYLO_SUPERMRE="$work/phy-prefix/bin/supermre"
 export SUPERPHYLO_DIAG="$work/phy-prefix/bin/superphylo-diag"
-# CMake writes executables into its source directory. Build a private copy.
-mkdir "$work/native"
-cp -R "$phy"/{CMakeLists.txt,cpp} "$work/native/"
-cmake -S "$work/native" -B "$work/phy-build" -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON
-cmake --build "$work/phy-build" --parallel "$jobs"
-cmake --install "$work/phy-build" --prefix "$work/phy-cmake"
-"$work/phy-cmake/bin/supermre" --version | grep -Fx 'supermre 1.0.0'
-"$work/phy-cmake/bin/superphylo-diag" --version | grep -Fx 'superphylo-diag 1.0.0'
+"$SUPERPHYLO_SUPERMRE" --version | grep -Fx 'supermre 1.0.0'
+"$SUPERPHYLO_DIAG" --version | grep -Fx 'superphylo-diag 1.0.0'
 
 mkdir "$work/pkg"
 cp -R "$phy"/{src,README.md,LICENSE,pyproject.toml} "$work/pkg/"
@@ -113,13 +107,14 @@ PYTHONPATH="$phy/src" python3 -m unittest discover -s "$phy/tests" -v
 toy="$phy/examples/toy_20seq"
 "$cli" run --dry-run -i "$toy/seqs.fa" -o "$work/unused" --device cpu --workers 2 -t 3 > "$work/plan.json"
 test ! -e "$work/unused"
-python3 - "$work/plan.json" "$phy/workflows/default_p25.json" <<'PY'
+python3 - "$work/plan.json" <<'PY'
 import json
 import sys
 from pathlib import Path
-plan, defaults = (json.loads(Path(name).read_text()) for name in sys.argv[1:])
+plan = json.loads(Path(sys.argv[1]).read_text())
 assert plan["dry_run"] and plan["effective_device"] == "cpu"
-assert plan["worker_threads_total"] == 6 and plan["replicates"] == defaults["replicates"]
+assert plan["worker_threads_total"] == 6 and len(plan["replicates"]) == 25
+assert plan["replicates"][0] == {"name": "none_0", "perm": "none", "perturb": 0}
 assert plan["stages"] == ["qc", "align", "trim", "tree", "supermre", "analyze"]
 assert plan["probes"]["superfasttree"]["executable"]
 PY

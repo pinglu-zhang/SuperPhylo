@@ -1,6 +1,6 @@
 # Diagnostics, Consensus & iTOL Guide
 
-This guide defines SuperMRE collapse rules, diagnostic fields and their units. See [validation records](VALIDATION.md) for the historical data behind the thresholds.
+This guide defines SuperMRE collapse rules, diagnostic fields, and their units. See [VALIDATION.md](VALIDATION.md) for compatibility notes and built-in release checks.
 
 ---
 

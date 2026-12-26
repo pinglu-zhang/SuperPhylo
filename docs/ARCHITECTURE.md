@@ -25,7 +25,7 @@ Landmark-guided Tree-Median Extended Majority-Rule Consensus (`SuperMRE`):
 2. Computes scale-free branch evidence `w_e = s_e · l_e / (l_e + median_l)`.
 3. Locks the exact strict-majority (`> R/2`) backbone.
 4. Resolves remaining polytomies via root-independent metric tree-median projection + landmark stable-clade projection with modal attachment reconstruction (`regraft`) + greedy split-level compatible MRE.
-5. Root-invariant damping reduces the weight of a polished split using the minimum observed frequency of staying on one side among sufficiently large regrafted clades whose attachment votes cross that split. For at least three replicates with collapse enabled, splits with `exact_count <= --collapse-exact` (default 1) must reach the projection threshold (default 0.20) to survive. Residual splits in this group require at least `max(--collapse-proj, 0.50)`. Set `--strict-binary` or `--collapse-proj 0` to disable collapse.
+5. Root-invariant damping down-weights splits crossed by unstable regrafted clades, and optional `Proj20` collapse contracts unsupported splits (see [DIAGNOSTICS.md](DIAGNOSTICS.md#4-supermre-proj20-consensus--unsupported-collapse)).
 
 ### `cpp/superphylo_diag.cpp` (`bin/superphylo-diag`)
 The diagnostic program matches bipartitions using 128-bit split keys.
@@ -42,11 +42,11 @@ The diagnostic program matches bipartitions using 128-bit split keys.
 | Stage | Module | Responsibilities |
 | :--- | :--- | :--- |
 | **1. Input QC** | `qc.py` | Streaming FASTA/gzip/zstd inspection, protein/nucleotide alphabet detection, duplicate/unsafe Newick ID detection, reversible ID sanitization (`id_map.tsv`), optional exact-sequence deduplication (`dedup_map.tsv`). |
-| **2. Stratified MSA** | `msa.py` | Runs `-super5` by default or `-align` per seed and permutation. Only Super5 receives explicit alphabet flags. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`. |
+| **2. Stratified MSA** | `msa.py` | Runs `-super5` by default or `-align` per seed and permutation (`none_0` + 4 permutations × 6 seeds for `K=25`; first 9 entries for `--preset fast`). Only Super5 receives explicit alphabet flags. |
 | **3. Streaming Trim** | `trim.py` | Wraps `superphylo-diag trim` (with pure-Python fallback) for `gap90` filtering on plain, `.gz`, or `.zst` alignments. |
 | **4. Replicate ML Trees** | `tree.py` | Drives `SuperFastTree` / `VeryFastTree` with auto protein/DNA models (`-lg` / `-nt -gtr`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues or multi-worker CPU scheduling, `/dev/shm` staging, atomic checkpoints, and per-replicate log archiving. |
 | **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support` (preserving EBC values), and reversible original leaf-ID restoration (`restore_leaf_ids`). |
-| **6. Analysis** | `analysis/` | Diagnostics, taxonomy, reference comparisons, convergence, reports and iTOL export. Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the available count R, appending R if absent. The first tree represents K=1. `convergence.tsv` reports normalized RF distance to the full consensus. |
+| **6. Analysis** | `analysis/` | Diagnostics, multi-rank taxonomy, reference comparisons, convergence curves, Markdown/JSON reports, iTOL overlays, and offline NHX export. |
 
 ---
 
@@ -66,10 +66,9 @@ SuperPhylo/
 │   ├── qc.py / msa.py / trim.py / tree.py / consensus.py
 │   └── analysis/                 # diagnostics.py, taxonomy.py, benchmark.py, convergence.py, topology.py, rogue.py, report.py
 ├── examples/toy_20seq/           # 20-taxon example (seqs, taxonomy, truth, 6 replicate trees)
-├── docs/                         # Usage, installation, diagnostics and validation guides
-├── workflows/default_p25.json    # Reference v1.0.0 workflow specification
+├── docs/                         # Usage, installation, diagnostics, and validation guides
 ├── tests/test_smoke.py           # Automated unit & end-to-end integration test suite
-├── Makefile & CMakeLists.txt     # Native build systems with PORTABLE=1 / -DPORTABLE=ON & install targets
+├── Makefile                      # Native C++17 build with PORTABLE=1 & install target
 ├── Dockerfile                    # Portable multi-stage container image
 └── .github/workflows/ci.yml      # GitHub Actions CI (-Wall -Wextra -Werror + unittest + toy demo)
 ```

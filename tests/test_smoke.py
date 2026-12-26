@@ -52,26 +52,34 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 for command in ("run", "analyze", "check", "--version"):
                     self.assertIn(command, stdout.getvalue())
 
-    def test_default_p25_matches_config(self):
-        data = json.loads((REPO_ROOT / "workflows/default_p25.json").read_text())
+    def test_default_config_and_p25_schedule(self):
         cfg = RunConfig(output_dir=Path("out"), tools=ToolPaths())
-        self.assertEqual(data["replicates"], [asdict(rep) for rep in stratified_replicates(cfg.replicates)])
-        self.assertEqual(data["msa_mode"], cfg.msa_mode)
-        self.assertEqual(data["alphabet"], cfg.alphabet)
-        self.assertEqual(data["qc"], {"sanitize_ids": cfg.sanitize_ids, "dedup": cfg.dedup})
-        self.assertEqual(data["trim"], {"max_gap_fraction": cfg.max_gap_fraction})
-        self.assertEqual(data["tree"], {"engine": cfg.tree_engine, "model": cfg.tree_model,
-                                        "gamma": cfg.tree_gamma, "double_precision": cfg.double_precision})
-        self.assertEqual(data["consensus"], {
-            key: getattr(cfg, key) for key in ("collapse_exact", "collapse_proj", "strict_binary",
-                                               "refit_branch_lengths")})
+        reps = [asdict(rep) for rep in stratified_replicates(cfg.replicates)]
+        self.assertEqual(len(reps), 25)
+        self.assertEqual(reps[0], {"name": "none_0", "perm": "none", "perturb": 0})
+        self.assertEqual(reps[-1], {"name": "bca_6", "perm": "bca", "perturb": 6})
+        self.assertEqual(cfg.msa_mode, "super5")
+        self.assertEqual(cfg.alphabet, "auto")
+        self.assertEqual(cfg.sanitize_ids, "auto")
+        self.assertFalse(cfg.dedup)
+        self.assertEqual(cfg.max_gap_fraction, 0.90)
+        self.assertEqual(cfg.tree_engine, "superfasttree")
+        self.assertEqual(cfg.tree_model, "auto")
+        self.assertTrue(cfg.tree_gamma)
+        self.assertTrue(cfg.double_precision)
+        self.assertEqual(cfg.collapse_exact, 1)
+        self.assertEqual(cfg.collapse_proj, 0.20)
+        self.assertFalse(cfg.strict_binary)
+        self.assertFalse(cfg.refit_branch_lengths)
         import inspect
         defaults = inspect.signature(run_diagnostics).parameters
-        for key, value in data["diagnostics"].items():
-            if key == "tbe_max_frac":
-                self.assertIn(f"double tbe_max_frac = {value};", (REPO_ROOT / "cpp/superphylo_diag.cpp").read_text())
-            else:
-                self.assertEqual(defaults[key].default, value)
+        expected_diag = {
+            "mid_frac": 0.01, "deep_frac": 0.05, "sh_red": 0.95,
+            "ebc_red": 0.20, "ebc_green": 0.90, "sh_gold": 0.90,
+        }
+        for key, value in expected_diag.items():
+            self.assertEqual(defaults[key].default, value)
+        self.assertIn("double tbe_max_frac = 0.05;", (REPO_ROOT / "cpp/superphylo_diag.cpp").read_text())
 
     def _dry_run(self, *args):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -91,7 +99,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
         return plan
 
     def test_fasta_dry_run_and_workflow_defaults(self):
-        data = json.loads((REPO_ROOT / "workflows/default_p25.json").read_text())
+        expected_reps = [asdict(rep) for rep in stratified_replicates(25)]
         fasta = REPO_ROOT / "examples/toy_20seq/seqs.fa"
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td) / "unused"
@@ -99,12 +107,20 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertEqual(plan["input_fasta"], str(fasta.resolve()))
             self.assertEqual(plan["output_dir"], str(dest.resolve()))
             self.assertEqual(plan["stages"], ["qc", "align", "trim", "tree", "supermre", "analyze"])
-            for key in ("msa_mode", "alphabet", "replicates"):
-                self.assertEqual(plan[key], data[key])
-            for group in ("qc", "trim", "consensus"):
-                self.assertEqual({k: plan[k] for k in data[group]}, data[group])
-            self.assertEqual(data["tree"], {"engine": plan["tree_engine"], "model": plan["tree_model"],
-                                            "gamma": plan["tree_gamma"], "double_precision": plan["double_precision"]})
+            self.assertEqual(plan["msa_mode"], "super5")
+            self.assertEqual(plan["alphabet"], "auto")
+            self.assertEqual(plan["replicates"], expected_reps)
+            self.assertEqual(plan["sanitize_ids"], "auto")
+            self.assertFalse(plan["dedup"])
+            self.assertEqual(plan["max_gap_fraction"], 0.90)
+            self.assertEqual(plan["collapse_exact"], 1)
+            self.assertEqual(plan["collapse_proj"], 0.20)
+            self.assertFalse(plan["strict_binary"])
+            self.assertFalse(plan["refit_branch_lengths"])
+            self.assertEqual(plan["tree_engine"], "superfasttree")
+            self.assertEqual(plan["tree_model"], "auto")
+            self.assertTrue(plan["tree_gamma"])
+            self.assertTrue(plan["double_precision"])
             self.assertEqual(plan["worker_threads_total"], 6)
             self.assertEqual(plan["effective_workers"], 3)
             self.assertEqual(plan["requested_device"], "auto")
@@ -112,7 +128,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
             short = self._dry_run("-i", fasta, "-o", dest, "--until", "align",
                                   "-k", 1, "--device", "cpu", "--workers", 4)
             self.assertEqual(short["stages"], ["qc", "align"])
-            self.assertEqual(short["replicates"], data["replicates"][:1])
+            self.assertEqual(short["replicates"], expected_reps[:1])
             self.assertEqual(short["effective_device"], "cpu")
             self.assertEqual(short["effective_workers"], 1)
             self.assertTrue(plan["filter_columns"])
@@ -125,7 +141,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
             build_parser().parse_args(["run", "--help"])
         self.assertEqual(exited.exception.code, 0)
         self.assertIn("--dry-run", help_text.getvalue())
-        self.assertIn(f"balanced (K={len(data['replicates'])}, default)", " ".join(help_text.getvalue().split()))
+        self.assertIn(f"balanced (K={len(expected_reps)}, default)", " ".join(help_text.getvalue().split()))
 
     def test_msa_dry_run_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1111,12 +1127,11 @@ class SuperPhyloTestSuite(unittest.TestCase):
                     "examples/toy_20seq/truth.nwk", "examples/toy_20seq/README.md",
                     "docs/README.md", "cpp/checked_io.h", "tests/verify_release.sh", "LICENSE", "CITATION.cff"):
             self.assertTrue((REPO_ROOT / rel).is_file(), rel)
-        for rel in ("pyproject.toml", "CMakeLists.txt", "README.md", "CHANGELOG.md"):
+        for rel in ("pyproject.toml", "README.md", "CHANGELOG.md"):
             self.assertIn(__version__, (REPO_ROOT / rel).read_text(encoding="utf-8"))
         for rel in ("LICENSE", "pyproject.toml", "README.md", "CONTRIBUTING.md"):
             self.assertIn("GPL-3.0-or-later", (REPO_ROOT / rel).read_text(encoding="utf-8"))
         self.assertIn("install: $(TARGETS)", (REPO_ROOT / "Makefile").read_text())
-        self.assertIn("install(TARGETS supermre superphylo-diag", (REPO_ROOT / "CMakeLists.txt").read_text())
 
     def test_unified_versions_and_bundled_toy_demo(self) -> None:
         self.assertEqual(__version__, "1.0.0")

@@ -141,11 +141,11 @@ superphylo analyze --tree consensus.nwk --support-kind ebc --replicates trees/*.
 
 ## Documentation
 
-- [Installation](docs/INSTALLATION.md) — prerequisites, Make/CMake builds, Docker, and three-repo setup.
+- [Installation](docs/INSTALLATION.md) — Conda, Docker, source build, and three-repo setup.
 - [User guide](docs/USER_GUIDE.md) — presets, multi-GPU/SLURM scheduling, checkpoints, and output layout.
 - [CLI reference](docs/CLI_REFERENCE.md) — options, defaults, `--dry-run` fields, and native command syntax.
 - [Diagnostics](docs/DIAGNOSTICS.md) — depth tiers, EBC/SH traffic lights, Perturbation-TBE, and Proj20 rules.
-- [Validation records](docs/VALIDATION.md) — calibration cohort, timing archives, and build verification.
+- [Validation](docs/VALIDATION.md) — release checks, test suites, and compatibility matrix.
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — sequence IDs, memory/staging, and build issues.
 - [Architecture](docs/ARCHITECTURE.md) — pipeline stages and native C++17 utilities.
 

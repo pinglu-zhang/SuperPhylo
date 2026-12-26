@@ -64,7 +64,6 @@ jobs:
           make install PREFIX="$RUNNER_TEMP/phy"
           "$RUNNER_TEMP/phy/bin/supermre" --version
           "$RUNNER_TEMP/phy/bin/superphylo-diag" --version
-          PYTHONPATH=tests python3 -m unittest test_smoke.SuperPhyloTestSuite.test_default_p25_matches_config
           python3 -m unittest discover -s tests -v
 
       - name: End-to-end smoke demo on examples/toy_20seq

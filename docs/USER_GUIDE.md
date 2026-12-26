@@ -34,7 +34,7 @@ See the [plan fields](CLI_REFERENCE.md#execution-plan).
 | `--preset balanced` *(default)* | `25` | Off | Stratified ensemble (`none_0` + 4 guide-tree perms × 6 seeds) |
 | `--preset accurate` | `25` | On (`--refit`) | Refit branch lengths on a binary consensus and transfer EBC labels |
 
-For FASTA input, `-k` sets a positive replicate count. `fast` takes the first nine entries of [default_p25.json](../workflows/default_p25.json) in order, `none_0`, `none_1`, `none_2`, `none_3`, `none_4`, `none_5`, `none_6`, `abc_1` and `abc_2`.
+For FASTA input, `-k` sets a positive replicate count. `--preset fast` runs the first 9 replicates (`none_0`–`none_6`, `abc_1`, `abc_2`).
 
 ### Branch-length refitting
 
@@ -65,7 +65,7 @@ By default (`K = 25`), SuperPhylo runs `supermuscle -super5` with the following 
 
 `--msa-mode align` selects the all-pairs command for each replicate. Both commands receive one permutation and seed per invocation. SuperMUSCLE’s standalone `-align -stratified -replicates 6` instead uses seeds 0 through 5 for 24 alignments.
 
-Convergence uses ordered prefixes of size `1, 3, 5, 9, 13, 17, 21, 25` up to the available count R, appending R if absent. The first tree represents K=1. `convergence.tsv` reports normalized RF distance to the full consensus.
+Pass `--convergence` to `superphylo analyze` to evaluate how nRF stabilizes across increasing replicate prefixes (see [DIAGNOSTICS.md](DIAGNOSTICS.md#6-replicate-convergence-curve---convergence)).
 
 ---
 
