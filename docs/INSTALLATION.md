@@ -47,14 +47,14 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
 
 | Component | Minimum Requirement | Notes |
 | :--- | :--- | :--- |
-| OS | Linux x86_64 / ARM64 (or WSL2 / macOS Apple Silicon & Intel) | Linux recommended for `/dev/shm` staging & multi-GPU runs; `Makefile` auto-detects macOS Clang/OpenMP and ARM64 |
-| C++ compiler | C++17, OpenMP, floating-point `std::from_chars` | GCC 11+ with libstdc++ |
+| OS | Linux x86_64 / ARM64, macOS (Apple Silicon & Intel), or Windows x86_64 | Linux recommended for `/dev/shm` staging & multi-GPU runs; Windows GPU runs work via WSL2 + Conda or Docker Desktop (`--gpus all`) |
+| C++ compiler | C++17 (GCC 11+, Apple Clang, or MSYS2 MinGW-w64 UCRT64) | OpenMP auto-detected; macOS works with Homebrew `libomp` or single-threaded fallback (`OPENMP=0`) |
 | Python | Python 3.9+ | Uses only the Python standard library at runtime |
 | Compression *(optional)* | `zstd` CLI | Required for reading `.zst` inputs |
 | Alignment engine *(for `run`)* | [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) 1.0.0+ | Generates stratified perturbation MSA ensembles |
 | Tree engine *(for `run`)* | [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree) 1.0.0+ or `VeryFastTree` | Infers replicate ML trees & optional `-nome -mllen` refit |
 
-### Build Native Engines & Install Python CLI
+### Linux
 
 ```bash
 git clone https://github.com/pinglu-zhang/SuperPhylo.git
@@ -72,14 +72,55 @@ supermre --version
 superphylo-diag --version
 ```
 
+### macOS (Apple Silicon ARM64 & Intel)
+
+The `Makefile` automatically detects Apple Silicon ARM64 and Homebrew `libomp` (and falls back cleanly to single-threaded execution if `libomp` is absent):
+
+```bash
+# Recommended for OpenMP multi-threading (optional)
+brew install libomp
+
+git clone https://github.com/pinglu-zhang/SuperPhylo.git
+cd SuperPhylo
+make -j"$(sysctl -n hw.ncpu)" PORTABLE=1
+make install PREFIX="$HOME/.local"
+pip install -e .
+superphylo check
+```
+
+To enable end-to-end `superphylo run` on macOS, also build [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE/blob/main/docs/INSTALLATION.md) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree/blob/master/docs/INSTALLATION.md) into the same `$HOME/.local` prefix (or place them on `PATH`).
+
+### Windows (x86_64 Native CPU & WSL2/Docker GPU)
+
+**Option A — Native Windows CPU (MSYS2 UCRT64 + Windows Python 3.9+)**:
+
+1. In an **MSYS2 UCRT64** shell, compile standalone static `bin/supermre.exe` and `bin/superphylo-diag.exe`:
+   ```bash
+   pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp make
+   git clone https://github.com/pinglu-zhang/SuperPhylo.git
+   cd SuperPhylo
+   make -j"$(nproc)" PORTABLE=1
+   ```
+2. In **PowerShell** (standard Windows Python 3.9+), install the CLI and verify:
+   ```powershell
+   cd SuperPhylo
+   pip install -e .
+   superphylo check
+   ```
+   For full `superphylo run` on native Windows CPU, also place `supermuscle.exe` and `superfasttree.exe` in sibling build directories, in your Python environment's `Scripts`/`bin` directory, or on `PATH`.
+
+**Option B — Windows with NVIDIA GPU (Recommended for GPU Acceleration)**:
+Install the all-in-one Linux CUDA build inside **WSL2** (`conda create -n superphylo -c malab -c conda-forge superphylo`) or run `docker run --rm --gpus all -v "${PWD}:/data" pingluzhang/superphylo:1.0.0-cuda ...` with **Docker Desktop**.
+
 ---
 
 ## 3. Connecting External Engines (`SuperMUSCLE` & `SuperFastTree`)
 
-When installing from source, SuperPhylo discovers tools in this priority order:
+When installing from source, SuperPhylo discovers tools (including `.exe` executables on Windows) in this priority order:
 1. Explicit environment variable (`SUPERPHYLO_*`)
 2. Local `./bin/` and sibling build directories (`../muscle/bin/supermuscle`, `../SuperFastTree/build-cpu/superfasttree`)
-3. System `PATH`
+3. Sibling binaries next to the active Python executable (allows unactivated Conda/venv invocation)
+4. System `PATH`
 
 | Tool | Environment Variable | `PATH` Binary Names |
 | :--- | :--- | :--- |

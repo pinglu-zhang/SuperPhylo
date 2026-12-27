@@ -2,7 +2,7 @@ name: ci_linux_x86
 
 on:
   push:
-    branches: [main, master, cross-platform]
+    branches: [main, master]
   pull_request:
     branches: [main, master]
   workflow_dispatch:

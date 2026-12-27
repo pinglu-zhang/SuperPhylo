@@ -56,18 +56,23 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
   superphylo check --strict
 ```
 
-### 2. Build from Source
+### 2. Build from Source (Linux, macOS, and Windows)
 
-- **Consensus & diagnostics only (`supermre` / `superphylo analyze`)**: Requires **GCC 11+** (C++17 floating-point `std::from_chars` and OpenMP) and **Python 3.9+**.
-- **Full sequence-to-tree pipeline (`superphylo run`)**: Also install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree); see the step-by-step [three-repository installation guide](docs/INSTALLATION.md#install-all-three-repositories).
+- **Consensus & diagnostics only (`supermre` / `superphylo analyze`)**: Requires a **C++17** compiler (Linux GCC 11+, macOS Apple Clang with optional Homebrew `libomp`, or Windows MSYS2 UCRT64 `g++`) and **Python 3.9+**.
+- **Full sequence-to-tree pipeline (`superphylo run`)**: Also install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree); see the [Installation Guide](docs/INSTALLATION.md) for Linux, macOS, and Windows setup (Windows GPU users can also run the prebuilt Linux CUDA images via **Docker Desktop** or **WSL2 + Conda**).
 
 ```bash
 git clone https://github.com/pinglu-zhang/SuperPhylo.git
 cd SuperPhylo
 
-# Build native C++17 + OpenMP engines (bin/supermre & bin/superphylo-diag)
+# Linux / macOS: build native C++17 engines (bin/supermre & bin/superphylo-diag)
+# On macOS, run `brew install libomp` first for multi-threaded OpenMP (or `make` works single-threaded without it)
 make                 # host compiler target
-# make PORTABLE=1    # portable x86-64-v3 build for clusters & containers
+# make PORTABLE=1    # portable x86-64-v3 on x86_64 (safe no-op on Apple Silicon ARM64)
+
+# Windows (inside an MSYS2 UCRT64 shell — builds standalone static bin/supermre.exe & bin/superphylo-diag.exe)
+# pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp make
+# make -j"$(nproc)" PORTABLE=1
 
 # Install Python CLI (standard library only, Python 3.9+)
 pip install -e .
