@@ -13,8 +13,8 @@ By default, `superphylo run` generates 25 stratified alignments with
 `supermre` (Proj20 consensus with branch lengths), and exports depth-stratified
 EBC/SH/TBE diagnostics, iTOL overlays, and offline NHX trees.
 
-- `superphylo run` — end-to-end pipeline from unaligned FASTA (`-i`, plain/`.gz`/`.zst`) or pre-built MSAs (`--msa`), with automatic GPU detection, resumable checkpoints, and SLURM job-array sharding (`--replicate`).
-- `superphylo analyze` — standalone diagnostics, rogue-taxon attribution, multi-rank taxonomy monophyly/Clade F1, reference benchmarking, convergence curves, iTOL annotations, and offline NHX export.
+- `superphylo run` — end-to-end pipeline from unaligned FASTA (`-i`, plain/`.gz`/`.zst`) or pre-built MSAs (`--msa`), with automatic GPU detection, rooting (`--root`), resumable checkpoints, and SLURM job-array sharding (`--replicate`).
+- `superphylo analyze` — analyze a completed run directory (`superphylo analyze out_dir --tax tax.tsv`) or any external Newick tree (`superphylo analyze tree.nwk -r reps/*.nwk`) with automatic EBC/SH detection, rogue-taxon attribution, multi-rank taxonomy/novel placement, benchmarking, and convergence curves.
 - `superphylo check` — verifies tool discovery, versions, CPU quota, and NVIDIA GPU readiness.
 
 The Python 3.9+ CLI uses only the standard library. The native C++17+OpenMP commands `supermre` and `superphylo-diag` also run standalone. Reading `.zst` files requires the `zstd` CLI.
@@ -94,7 +94,7 @@ superphylo analyze \
   -o /tmp/toy_demo_out
 
 cat /tmp/toy_demo_out/report.md
-cat /tmp/toy_demo_out/diagnostics/rogue_taxa.tsv
+cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
 ```
 
 ### 4. Common Workflows
@@ -106,8 +106,11 @@ superphylo run -i seqs.fa -o out_dir --dry-run
 # Default balanced run (K=25, auto alphabet/model, auto CPU/GPU detection)
 superphylo run -i seqs.fa -o out_dir
 
-# Multi-GPU run with ML branch-length refitting (preserves Proj20 collapse), outgroup rooting & taxonomy
-superphylo run -i seqs.fa -o refit_dir --preset accurate --outgroup OutgroupID --tax taxonomy.tsv --gpus 0,1
+# Multi-GPU run with ML branch-length refitting (preserves Proj20 collapse), rooting & taxonomy
+superphylo run -i seqs.fa -o refit_dir --preset accurate --root minvar --tax taxonomy.tsv --gpus 0,1
+
+# Add taxonomy or convergence analysis to a completed run directory (auto-loads tree, replicates & QC)
+superphylo analyze out_dir --tax taxonomy.tsv --convergence -o out_analysis
 
 # Deduplicate identical sequences during alignment/tree search, then restore them as zero-length tips
 superphylo run -i seqs.fa -o dedup_dir --dedup --restore-duplicates --compact-work --gpus 0,1
@@ -122,20 +125,21 @@ superphylo run -i seqs.fa -o shared_out --compact-work
 # Standalone SuperMRE consensus (supports -o, @trees.list, --binary-out, and --strict-binary)
 ./bin/supermre -o consensus.nwk trees/*.nwk
 
-# Standalone analysis on a consensus tree (specify --support-kind ebc for EBC labels)
-superphylo analyze --tree consensus.nwk --support-kind ebc --replicates trees/*.nwk --tax taxonomy.tsv -o analysis_out
+# Standalone analysis on any Newick tree (auto-detects EBC vs SH supports)
+superphylo analyze consensus.nwk -r trees/*.nwk --tax taxonomy.tsv -o analysis_out
 ```
 
 ### Key Outputs of `superphylo run`
 
-| Output | Description |
-| :--- | :--- |
-| `superphylo.nwk` | Final SuperMRE consensus tree with original leaf IDs, branch lengths, and EBC supports |
-| `single_tree.nwk` | First-replicate ML tree with restored leaf IDs and SH-like local supports |
-| `report.md` / `summary.json` | Human-readable Markdown report and machine-readable JSON summary |
-| `diagnostics/` | Per-edge EBC/SH/TBE tables (`edges_diagnostics.tsv`, `red_flags.tsv`, `rogue_taxa.tsv`) |
-| `itol/` & `itol/single_tree/` | Drag-and-drop iTOL v5 branch colors, labels, and rogue-taxon bar overlays |
-| `nhx/` | Offline `[&&NHX:...]` annotated trees (`superphylo.nhx`, `single_tree.nhx`) for FigTree / Dendroscope / `ggtree` |
+Outputs are intentionally lean (modeled after IQ-TREE / GTDB-Tk). Only the two primary deliverables sit at the root, one offline viewing tree sits in `visualization/`, and only non-empty tables are written to `supplementary/`:
+
+| Priority | Output | Description |
+| :--- | :--- | :--- |
+| **Primary** | `superphylo.nwk` | Final SuperMRE consensus tree with original leaf IDs, branch lengths, and EBC supports |
+| **Primary** | `report.md` | Concise diagnostic report (Executive Summary, consensus robustness, taxonomy/novel clades, risk audit) |
+| Visualization | `visualization/superphylo.nhx` | Offline `[&&NHX:...]` tree (tier/EBC/TBE/light) for FigTree, Dendroscope, and R `ggtree` (add `--itol` or `--dual-support` for extra overlays) |
+| Supplementary | `supplementary/` | `summary.json`, `edges.tsv`, plus non-empty `rogue_taxa.tsv`, `red_flags.tsv`, and `taxonomy/` (add `--export-single-tree` for `single_tree.nwk`) |
+| Internal | `work/` | Resumable checkpoints, QC stats (`seq_stats.tsv`), replicate MSAs/trees, and logs |
 
 ---
 

@@ -10,15 +10,18 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List
 
-from .analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
+from .analysis.diagnostics import (export_dual_support_tree, export_itol_annotations,
+                                   export_itol_taxonomy_colorstrips, export_nhx_tree,
+                                   run_diagnostics, summarize_edges_taxonomy, tsv_has_data_rows)
+from .analysis.placement import evaluate_novel_placement_multi_rank
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import _inspect_taxonomy_columns, evaluate_taxonomy_multi_rank
 from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import RunConfig, parse_gpu_ids, select_replicates, stratified_replicates
 from .consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
-                        restore_leaf_ids, root_tree_on_outgroup)
+                        restore_leaf_ids, root_tree)
 from .msa import msa_spec, run_msa_ensemble
-from .qc import _has_unsafe_chars, run_input_qc
+from .qc import _has_unsafe_chars, load_seq_stats_tsv, run_input_qc
 from .runner import (engine_record, file_record, load_checkpoint, log_progress, log_warning,
                      open_text_stream, read_json, recorded_input, save_checkpoint, stage_input,
                      stage_spec, write_json_atomic)
@@ -118,9 +121,10 @@ def _run_settings(cfg, inputs, reps, *, dry_run):
         "tools": cfg.tools.as_dict(),
     }
     for key in ("until", "msa_mode", "alphabet", "max_gap_fraction", "sanitize_ids", "dedup",
-                "restore_duplicates", "outgroup", "replicate_filter", "compact_work", "tree_engine",
-                "tree_model", "tree_gamma", "double_precision", "tree_ext", "gpus", "threads",
-                "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
+                "restore_duplicates", "root_method", "outgroup", "export_itol",
+                "export_dual_support", "export_single_tree", "replicate_filter", "compact_work",
+                "tree_engine", "tree_model", "tree_gamma", "double_precision", "tree_ext", "gpus",
+                "threads", "workers", "use_shm", "strict_binary", "collapse_exact", "collapse_proj",
                 "refit_branch_lengths", "keep_work", "force"):
         config[key] = getattr(cfg, key)
     return config
@@ -350,44 +354,111 @@ def _resolve_working_outgroup(outgroup: List[str], mapping: Dict[str, str], qc: 
 
 def _analyze(cfg, tree_files, working_final, working_single, mapping, summary):
     out = cfg.output_dir
-    cons_dir = out / "diagnostics" / "consensus"
-    single_dir = out / "diagnostics" / "single_tree"
-    if len(tree_files) >= 2:
-        for key, target, directory, kind in (
-            ("diagnostics_consensus", working_final, cons_dir, "ebc"),
-            ("diagnostics_single_tree", working_single, single_dir, "sh"),
-        ):
-            summary[key] = run_diagnostics(target, tree_files, out_dir=directory, support_kind=kind,
-                                           threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag)
-            if mapping:
-                _restore_diagnostics(directory, mapping)
-        n_rep_leaves = summary.get("representative_sequences", summary["output_tree_leaves"])
-        summary["itol"] = export_itol_annotations(cons_dir, out / "itol",
-                                                  n_leaves=n_rep_leaves, support_kind="ebc")
-        single_itol = export_itol_annotations(single_dir, out / "itol" / "single_tree",
-                                              n_leaves=n_rep_leaves, support_kind="sh")
-        if single_itol:
-            summary["itol_single_tree"] = single_itol
-        nhx_exports: Dict[str, str] = {}
-        cons_nhx = export_nhx_tree(out / "superphylo.nwk", cons_dir, out / "nhx" / "superphylo.nhx")
-        if cons_nhx is not None:
-            nhx_exports["consensus"] = str(cons_nhx)
-        if summary.get("single_tree"):
-            single_nhx = export_nhx_tree(Path(summary["single_tree"]), single_dir, out / "nhx" / "single_tree.nhx")
-            if single_nhx is not None:
-                nhx_exports["single_tree"] = str(single_nhx)
-        if nhx_exports:
-            summary["nhx"] = nhx_exports
-    if cfg.taxonomy_path:
-        tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
-        summary["taxonomy"] = evaluate_taxonomy_multi_rank(
-            working_final, tax, tax_col="all", replicate_trees=tree_files, out_dir=out / "taxonomy",
-            threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag,
-        )
-    report = generate_markdown_report(summary, out / "report.md",
-                                      diag_dir=cons_dir if len(tree_files) >= 2 else None,
-                                      single_diag_dir=single_dir if len(tree_files) >= 2 else None)
-    summary["report_md"] = str(report)
+    viz_dir = out / "visualization"
+    supp_dir = out / "supplementary"
+    final_tree = out / "superphylo.nwk"
+    seq_stats = None
+    if summary.get("qc", {}).get("seq_stats_tsv"):
+        seq_stats = load_seq_stats_tsv(Path(summary["qc"]["seq_stats_tsv"])) or None
+
+    edge_taxa_single = None
+    edge_taxa_cons = None
+    supp_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="sp_diag_stage_") as tmp_td:
+        tmp_root = Path(tmp_td)
+        cons_stage = tmp_root / "consensus"
+        single_stage = tmp_root / "single_tree"
+
+        if len(tree_files) >= 2:
+            for key, target, directory, kind in (
+                ("diagnostics_consensus", working_final, cons_stage, "ebc"),
+                ("diagnostics_single_tree", working_single, single_stage, "sh"),
+            ):
+                summary[key] = run_diagnostics(target, tree_files, out_dir=directory, support_kind=kind,
+                                               threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag)
+                if mapping:
+                    _restore_diagnostics(directory, mapping)
+
+            # Promote ONLY minimal non-empty diagnostic tables into supplementary/
+            edges_out = supp_dir / "edges.tsv"
+            shutil.copyfile(cons_stage / "edges_diagnostics.tsv", edges_out)
+            summary["edges_tsv"] = str(edges_out)
+
+            if tsv_has_data_rows(single_stage / "red_flags.tsv"):
+                rf_out = supp_dir / "red_flags.tsv"
+                shutil.copyfile(single_stage / "red_flags.tsv", rf_out)
+                summary["red_flags_tsv"] = str(rf_out)
+
+            rogue_src = (
+                single_stage / "rogue_taxa.tsv"
+                if tsv_has_data_rows(single_stage / "rogue_taxa.tsv")
+                else (cons_stage / "rogue_taxa.tsv" if tsv_has_data_rows(cons_stage / "rogue_taxa.tsv") else None)
+            )
+            if rogue_src is not None:
+                rog_out = supp_dir / "rogue_taxa.tsv"
+                shutil.copyfile(rogue_src, rog_out)
+                summary["rogue_taxa_tsv"] = str(rog_out)
+
+            # Always emit the 1 default viewing tree: visualization/superphylo.nhx
+            cons_nhx = export_nhx_tree(final_tree, cons_stage, viz_dir / "superphylo.nhx")
+            if cons_nhx is not None:
+                summary["nhx"] = str(cons_nhx)
+
+            # Opt-in extra visualization exports
+            if cfg.export_dual_support:
+                dual_nwk = export_dual_support_tree(final_tree, cons_stage, viz_dir / "superphylo_ebc_tbe.nwk")
+                if dual_nwk is not None:
+                    summary["dual_support_tree"] = str(dual_nwk)
+
+            if cfg.export_itol:
+                n_rep_leaves = summary.get("representative_sequences", summary["output_tree_leaves"])
+                summary["itol"] = export_itol_annotations(
+                    cons_stage, viz_dir / "itol", n_leaves=n_rep_leaves,
+                    support_kind="ebc", diag_meta=summary["diagnostics_consensus"],
+                )
+
+        if cfg.taxonomy_path:
+            tax_dir = supp_dir / "taxonomy"
+            tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
+            summary["taxonomy"] = evaluate_taxonomy_multi_rank(
+                working_final, tax, tax_col="all", replicate_trees=tree_files, out_dir=tax_dir,
+                threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag,
+            )
+            placement = evaluate_novel_placement_multi_rank(
+                final_tree, cfg.taxonomy_path, tax_col="all",
+                diag_dir=cons_stage if len(tree_files) >= 2 else None,
+                out_dir=tax_dir,
+            )
+            if placement is not None:
+                summary["placement"] = placement
+            if cfg.export_itol:
+                leaf_set_names = set(build_leaf_hash_map(final_tree)[0].keys())
+                colorstrips = export_itol_taxonomy_colorstrips(
+                    cfg.taxonomy_path, viz_dir / "itol", tax_col="all", leaf_filter=leaf_set_names,
+                )
+                if colorstrips:
+                    summary.setdefault("itol", {}).update(colorstrips)
+            if len(tree_files) >= 2:
+                edge_taxa_cons = summarize_edges_taxonomy(final_tree, cons_stage, cfg.taxonomy_path)
+                if tsv_has_data_rows(single_stage / "red_flags.tsv"):
+                    if summary.get("single_tree") and Path(summary["single_tree"]).is_file():
+                        single_for_tax = Path(summary["single_tree"])
+                    elif mapping:
+                        single_for_tax = tmp_root / "single_restored.nwk"
+                        restore_leaf_ids(working_single, Path(summary["qc"]["id_map_tsv"]), single_for_tax)
+                    else:
+                        single_for_tax = working_single
+                    edge_taxa_single = summarize_edges_taxonomy(single_for_tax, single_stage, cfg.taxonomy_path)
+
+        report = generate_markdown_report(summary, out / "report.md",
+                                          diag_dir=cons_stage if len(tree_files) >= 2 else None,
+                                          single_diag_dir=single_stage if len(tree_files) >= 2 else None,
+                                          edge_taxa=edge_taxa_single,
+                                          consensus_edge_taxa=edge_taxa_cons,
+                                          seq_stats=seq_stats,
+                                          output_root=out)
+        summary["report_md"] = str(report)
 
 
 def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
@@ -430,10 +501,14 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
             raise ValueError(f"Expected an output directory: {directory}")
     archive_paths = []
     if cfg.force and not shard_mode:
-        archive_paths = [out / name for name in ("diagnostics", "itol", "nhx", "taxonomy", "report.md",
-                                                 "summary.json", "single_tree.nwk")]
-    targets = {(out / f).resolve() for f in ("summary.json", "superphylo.nwk", "single_tree.nwk",
-                                             "report.md", "work/run_config.json")}
+        archive_paths = [out / name for name in ("visualization", "supplementary", "report.md",
+                                                 "diagnostics", "itol", "nhx", "taxonomy",
+                                                 "summary.json", "single_tree.nwk", "superphylo_ebc_tbe.nwk")]
+    targets = {(out / f).resolve() for f in (
+        "superphylo.nwk", "report.md", "work/run_config.json",
+        "supplementary/summary.json", "supplementary/single_tree.nwk",
+        "visualization/superphylo.nhx", "visualization/superphylo_ebc_tbe.nwk",
+    )}
     for src in inputs + ([cfg.taxonomy_path] if cfg.taxonomy_path else []):
         if not src.is_file() or not src.stat().st_size:
             raise ValueError(f"Missing or empty file: {src}")
@@ -466,9 +541,11 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
     mapping = {}
     cached_trees = {}
 
+    summary_path = out / "supplementary" / "summary.json"
+
     def finish() -> Dict:
         if not shard_mode:
-            write_json_atomic(out / "summary.json", summary)
+            write_json_atomic(summary_path, summary)
         return summary
 
     if cfg.msa_inputs:
@@ -508,6 +585,12 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
             log_warning(
                 f"Detected internal stop codons ('*') in {qc['n_internal_stops']} sequence(s) "
                 "(possible pseudogenes, frameshifts, or translation table mismatch).",
+                quiet=cfg.quiet,
+            )
+        if qc.get("n_short_fragments", 0):
+            log_warning(
+                f"Detected {qc['n_short_fragments']} short fragment sequence(s) (<50% of median length "
+                f"{qc['median_len']:.0f}); check work/qc/seq_stats.tsv if rogue taxa appear.",
                 quiet=cfg.quiet,
             )
         if qc["id_map_tsv"]:
@@ -568,11 +651,23 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
             )
     working_outgroup = (_resolve_working_outgroup(cfg.outgroup, mapping, summary.get("qc"))
                         if cfg.outgroup else None)
-    if working_outgroup:
+    eff_root_method = cfg.root_method
+    if eff_root_method == "none" and working_outgroup:
+        eff_root_method = "outgroup"
+    if eff_root_method != "none":
         rooted_working = work / "consensus_rooted.nwk"
-        root_meta = root_tree_on_outgroup(working_final, working_outgroup, rooted_working)
-        working_final = rooted_working
-        summary["rooting"] = {**root_meta, "outgroup": list(cfg.outgroup)}
+        root_meta = root_tree(working_final, rooted_working, method=eff_root_method, outgroup=working_outgroup)
+        if root_meta is not None:
+            working_final = rooted_working
+            if cfg.outgroup:
+                root_meta = {**root_meta, "outgroup": list(cfg.outgroup)}
+                if not root_meta.get("monophyletic", True):
+                    log_warning(
+                        f"Outgroup is not strictly monophyletic in consensus (F1={root_meta['outgroup_f1']*100:.1f}%, "
+                        f"core={root_meta['core_outgroup']}/{root_meta['outgroup_size']}); rooted on best-F1 edge.",
+                        quiet=cfg.quiet,
+                    )
+            summary["rooting"] = root_meta
     final = out / "superphylo.nwk"
     if mapping:
         restored = restore_leaf_ids(working_final, Path(summary["qc"]["id_map_tsv"]), final)
@@ -584,19 +679,21 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
 
     working_single = tree_files[0]
     if len(tree_files) >= 2:
-        if working_outgroup:
+        if eff_root_method != "none":
             rooted_single = work / "single_tree_rooted.nwk"
             try:
-                root_tree_on_outgroup(tree_files[0], working_outgroup, rooted_single)
+                root_tree(tree_files[0], rooted_single, method=eff_root_method, outgroup=working_outgroup)
                 working_single = rooted_single
             except ValueError as exc:
-                log_warning(f"Could not root single-tree representative on --outgroup: {exc}", quiet=cfg.quiet)
-        single_out = out / "single_tree.nwk"
-        if mapping:
-            restore_leaf_ids(working_single, Path(summary["qc"]["id_map_tsv"]), single_out)
-        else:
-            shutil.copyfile(working_single, single_out)
-        summary["single_tree"] = str(single_out)
+                log_warning(f"Could not root single-tree representative ({eff_root_method}): {exc}", quiet=cfg.quiet)
+        if cfg.export_single_tree:
+            single_out = out / "supplementary" / "single_tree.nwk"
+            single_out.parent.mkdir(parents=True, exist_ok=True)
+            if mapping:
+                restore_leaf_ids(working_single, Path(summary["qc"]["id_map_tsv"]), single_out)
+            else:
+                shutil.copyfile(working_single, single_out)
+            summary["single_tree"] = str(single_out)
 
     if cfg.restore_duplicates and summary.get("qc", {}).get("dedup_map_tsv"):
         id_map_p = Path(summary["qc"]["id_map_tsv"]) if mapping else None
@@ -628,18 +725,19 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         sources.append(file_record(cfg.taxonomy_path))
     engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
     spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
-                      report_schema=4, outgroup=cfg.outgroup,
+                      report_schema=7, root_method=cfg.root_method, outgroup=cfg.outgroup,
+                      export_itol=cfg.export_itol, export_dual_support=cfg.export_dual_support,
+                      export_single_tree=cfg.export_single_tree,
                       restore_duplicates=cfg.restore_duplicates,
                       refit=summary.get("refit", {}).get("status"), leaf_set=summary["leaf_set"])
     done = work / "analyze.done.json"
-    summary_path = out / "summary.json"
     outputs = [summary_path, out / "report.md"]
     if summary.get("single_tree"):
         outputs.append(Path(summary["single_tree"]))
 
     def analysis_outputs():
         files = list(outputs)
-        for folder in ("diagnostics", "itol", "nhx", "taxonomy"):
+        for folder in ("visualization", "supplementary"):
             files.extend(sorted(p for p in (out / folder).rglob("*") if p.is_file()))
         return files
 

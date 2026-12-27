@@ -10,19 +10,33 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import __version__
 from .analysis.benchmark import evaluate_against_reference
 from .analysis.convergence import convergence_curve
-from .analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
+from .analysis.diagnostics import (export_dual_support_tree, export_itol_annotations,
+                                   export_itol_taxonomy_colorstrips, export_nhx_tree,
+                                   run_diagnostics, summarize_edges_taxonomy, tsv_has_data_rows)
+from .analysis.placement import evaluate_novel_placement_multi_rank
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
-from .analysis.topology import inspect_tree
+from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import PRESETS, RunConfig, ToolPaths, available_cpu_count, parse_gpu_ids
+from .consensus import restore_leaf_ids
 from .pipeline import RUN_STAGES, run_pipeline
-from .runner import log_progress, log_warning, write_json_atomic
+from .qc import compute_fasta_seq_stats, load_seq_stats_tsv
+from .runner import log_progress, log_warning, read_json, write_json_atomic
+
+
+_CONSENSUS_FILENAMES = frozenset({
+    "superphylo.nwk",
+    "consensus.nwk",
+    "consensus_raw.nwk",
+    "consensus_mllen_ebc.nwk",
+})
 
 
 def _expand_tree_args(raw: List[str]) -> List[Path]:
@@ -109,127 +123,173 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. run
     p_run = sub.add_parser(
         "run",
-        help="Build a consensus tree from sequences or alignments",
+        help="Build a consensus tree and diagnostic report from sequences or alignments",
     )
-    inp = p_run.add_mutually_exclusive_group(required=True)
+    g_run_core = p_run.add_argument_group("Core options")
+    inp = g_run_core.add_mutually_exclusive_group(required=True)
     inp.add_argument("-i", "--input", type=Path, help="Input FASTA file (.fa/.fasta/.gz/.zst)")
     inp.add_argument("--msa", nargs="+", type=Path, help="Start from existing MSAs or a directory, using one replicate per file")
-    p_run.add_argument("-o", "--output", type=Path, required=True, help="Output directory (resumes by default)")
-    p_run.add_argument(
+    g_run_core.add_argument("-o", "--output", type=Path, required=True, help="Output directory (resumes by default)")
+    g_run_core.add_argument(
         "--preset",
         choices=list(PRESETS.keys()),
         default="balanced",
         help="Speed/accuracy preset: fast (K=9), balanced (K=25, default), accurate (K=25 + refit)",
     )
-    p_run.add_argument("--msa-mode", choices=["super5", "align"], default="super5",
-                       help="SuperMUSCLE command for FASTA input (default super5)")
-    p_run.add_argument("--alphabet", choices=["auto", "protein", "nucleotide"], default="auto",
-                       help="QC and tree alphabet. Only super5 accepts an explicit alignment alphabet.")
-    p_run.add_argument("-k", "--replicates", type=int, default=None, help="Override perturbation replicate count")
-    p_run.add_argument(
+    g_run_core.add_argument("--tax", type=Path, default=None,
+                            help="Taxonomy TSV for monophyly/Clade F1 and automatic novel-sequence placement")
+
+    g_run_opt = p_run.add_argument_group("Rooting & optional exports")
+    g_run_opt.add_argument(
+        "--root",
+        choices=["none", "midpoint", "minvar", "outgroup", "outgroup-tolerant"],
+        default="none",
+        help="Tree rooting method applied before diagnostics and NHX export (default: none; implied outgroup when --outgroup is set)",
+    )
+    g_run_opt.add_argument("--outgroup", type=str, default=None,
+                           help="Comma-separated outgroup leaf ID(s) to root output trees")
+    g_run_opt.add_argument("--refit", action="store_true",
+                           help="Refit ML branch lengths on consensus tree (fits binary pre-collapse topology and restores Proj20 polytomies)")
+    g_run_opt.add_argument("--itol", action="store_true",
+                           help="Export optional iTOL v5 overlay files into visualization/itol/")
+    g_run_opt.add_argument("--dual-support", action="store_true",
+                           help="Export optional dual EBC/TBE branch-labeled tree into visualization/")
+    g_run_opt.add_argument("--export-single-tree", action="store_true",
+                           help="Also copy the restored first-replicate ML tree to supplementary/single_tree.nwk")
+
+    g_run_adv = p_run.add_argument_group("Advanced & compute options")
+    g_run_adv.add_argument("-k", "--replicates", type=int, default=None, help="Override perturbation replicate count")
+    g_run_adv.add_argument(
         "--replicate",
         type=str,
         default=None,
         help="Shard mode (e.g. SLURM job array): run only the selected 0-based index, range (0-4), or replicate name up to tree inference",
     )
-    p_run.add_argument(
+    g_run_adv.add_argument(
         "--until",
         choices=RUN_STAGES,
         default="analyze",
         help="Stop after the selected pipeline stage",
     )
-    p_run.add_argument("--tax", type=Path, default=None, help="Optional taxonomy TSV for monophyly/Clade F1")
-    p_run.add_argument(
-        "--sanitize-ids",
-        choices=["auto", "always", "never"],
-        default="auto",
-        help="Reversibly sanitize Newick-unsafe sequence IDs (default: auto)",
-    )
-    p_run.add_argument("--dedup", action="store_true", help="Keep one leaf per identical sequence and record membership in work/qc/dedup_map.tsv")
-    p_run.add_argument("--restore-duplicates", action="store_true",
-                       help="With --dedup, graft identical sequences back onto superphylo.nwk as zero-length sister tips")
-    p_run.add_argument("--outgroup", type=str, default=None,
-                       help="Comma-separated outgroup leaf ID(s) to root the output tree before diagnostics and iTOL export")
-    p_run.add_argument("--refit", action="store_true",
-                       help="Refit ML branch lengths on consensus tree (fits binary pre-collapse topology and restores Proj20 polytomies)")
-    p_run.add_argument(
+    g_run_adv.add_argument("--msa-mode", choices=["super5", "align"], default="super5",
+                           help="SuperMUSCLE command for FASTA input (default super5)")
+    g_run_adv.add_argument("--alphabet", choices=["auto", "protein", "nucleotide"], default="auto",
+                           help="QC and tree alphabet. Only super5 accepts an explicit alignment alphabet.")
+    g_run_adv.add_argument(
         "--model",
         type=str.lower, choices=["auto", "lg", "wag", "jtt", "gtr", "jc"],
         default="auto",
         help="Substitution model: auto (lg for protein, gtr for nucleotide) or explicit (lg/wag/jtt/gtr/jc)",
     )
-    p_run.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="Compute device mode")
-    p_run.add_argument("--gpus", type=str, default=None, help="Comma-separated GPU IDs (e.g. 0,1,2)")
-    p_run.add_argument("-t", "--threads", type=int, default=None,
-                       help="CPU threads per worker (default: auto, divided across concurrent workers)")
-    p_run.add_argument("--workers", type=int, default=1, help="Concurrent CPU replicate workers when --gpus is unset")
-    p_run.add_argument("--no-shm", action="store_true", help="Disable /dev/shm staging for compressed MSAs")
-    p_run.add_argument(
+    g_run_adv.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="Compute device mode")
+    g_run_adv.add_argument("--gpus", type=str, default=None, help="Comma-separated GPU IDs (e.g. 0,1,2)")
+    g_run_adv.add_argument("-t", "--threads", type=int, default=None,
+                           help="CPU threads per worker (default: auto, divided across concurrent workers)")
+    g_run_adv.add_argument("--workers", type=int, default=1, help="Concurrent CPU replicate workers when --gpus is unset")
+    g_run_adv.add_argument("--no-shm", action="store_true", help="Disable /dev/shm staging for compressed MSAs")
+    g_run_adv.add_argument(
         "--engine",
         choices=["superfasttree", "veryfasttree"],
         default="superfasttree",
         help="ML tree inference engine",
     )
-    p_run.add_argument("--max-gap", type=float, default=0.90, help="Maximum column gap fraction in [0, 1] (1 disables filtering)")
-    p_run.add_argument("--strict-binary", action="store_true", help="Disable SuperMRE Proj20 unsupported collapse")
-    p_run.add_argument(
+    g_run_adv.add_argument("--max-gap", type=float, default=0.90, help="Maximum column gap fraction in [0, 1] (1 disables filtering)")
+    g_run_adv.add_argument(
+        "--sanitize-ids",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help="Reversibly sanitize Newick-unsafe sequence IDs (default: auto)",
+    )
+    g_run_adv.add_argument("--dedup", action="store_true", help="Keep one leaf per identical sequence and record membership in work/qc/dedup_map.tsv")
+    g_run_adv.add_argument("--restore-duplicates", action="store_true",
+                           help="With --dedup, graft identical sequences back onto superphylo.nwk as zero-length sister tips")
+    g_run_adv.add_argument("--strict-binary", action="store_true", help="Disable SuperMRE Proj20 unsupported collapse")
+    g_run_adv.add_argument(
         "--collapse-proj",
         type=float,
         default=0.20,
         help="SuperMRE projection support threshold for unsupported collapse (default: 0.20)",
     )
-    p_run.add_argument(
+    g_run_adv.add_argument(
         "--collapse-exact",
         type=int,
         default=1,
         help="Max exact replicate count eligible for SuperMRE collapse (default: 1)",
     )
-    p_run.add_argument("--keep-work", action="store_true", help="Keep uncompressed intermediate raw MSAs")
-    p_run.add_argument(
+    g_run_adv.add_argument("--keep-work", action="store_true", help="Keep uncompressed intermediate raw MSAs")
+    g_run_adv.add_argument(
         "--compact-work",
         action="store_true",
         help="Remove intermediate trimmed MSAs after consensus/refit completes (keeps checkpoints and trees)",
     )
-    p_run.add_argument("--dry-run", action="store_true",
-                       help="Print the JSON plan without writing files or running external tools")
-    p_run.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
-    p_run.add_argument("-q", "--quiet", action="store_true", help="Suppress stage progress messages on stderr")
+    g_run_adv.add_argument("--dry-run", action="store_true",
+                           help="Print the JSON plan without writing files or running external tools")
+    g_run_adv.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
+    g_run_adv.add_argument("-q", "--quiet", action="store_true", help="Suppress stage progress messages on stderr")
 
     # 2. analyze
     p_ana = sub.add_parser(
         "analyze",
-        help="Inspect a tree, compare replicates and export diagnostics",
+        help="Analyze a completed run directory or any Newick tree",
     )
-    p_ana.add_argument("--support-kind", choices=["sh", "ebc", "bootstrap", "unknown"], default="sh",
-                       help="Internal label type. Use ebc for SuperMRE trees.")
-    p_ana.add_argument("--tree", type=Path, required=True, help="Target Newick tree to inspect/analyze")
-    p_ana.add_argument("--replicates", nargs="+", default=None, help="Replicate trees (or @trees.list) for diagnostics")
-    p_ana.add_argument("--tax", type=Path, default=None, help="Taxonomy TSV (2-col or multi-rank) for monophyly/F1")
-    p_ana.add_argument(
+    g_ana_core = p_ana.add_argument_group("Core options")
+    g_ana_core.add_argument(
+        "target",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Existing `superphylo run` output directory OR a Newick tree file (shorthand for --tree)",
+    )
+    g_ana_core.add_argument("--tree", type=Path, default=None, help="Target Newick tree file (optional if positional target is given)")
+    g_ana_core.add_argument("-r", "--replicates", nargs="+", default=None,
+                            help="Replicate trees (or @trees.list; auto-loaded when target is a run directory)")
+    g_ana_core.add_argument("--tax", type=Path, default=None,
+                            help="Taxonomy TSV for monophyly/F1, shattered-clade anatomy & novel placement")
+    g_ana_core.add_argument("-o", "--output", type=Path, default=None,
+                            help="Output directory for report.md, visualization/ & supplementary/")
+
+    g_ana_opt = p_ana.add_argument_group("Optional diagnostics & exports")
+    g_ana_opt.add_argument("--truth", type=Path, default=None, help="Reference truth Newick for stratified RF accuracy")
+    g_ana_opt.add_argument("--convergence", action="store_true", help="Compute K-replicate subsampling convergence curve")
+    g_ana_opt.add_argument("--fasta", type=Path, default=None,
+                           help="Optional FASTA file to cross-attribute rogue taxa with length & ambiguity QC flags")
+    g_ana_opt.add_argument("--itol", action="store_true", help="Export optional iTOL v5 overlay files into visualization/itol/")
+    g_ana_opt.add_argument("--no-itol", action="store_true", help=argparse.SUPPRESS)
+    g_ana_opt.add_argument("--dual-support", action="store_true",
+                           help="Export optional dual EBC/TBE branch-labeled tree into visualization/")
+
+    g_ana_adv = p_ana.add_argument_group("Advanced options")
+    g_ana_adv.add_argument(
+        "--support-kind",
+        choices=["auto", "sh", "ebc", "bootstrap", "unknown"],
+        default="auto",
+        help="Internal label type (default: auto-detect ebc vs sh)",
+    )
+    g_ana_adv.add_argument(
         "--tax-col",
         type=str,
         default="all",
-        help="Rank name or 0-based column (0=leaf_id, 1=first rank), or 'all' to evaluate every rank (default: all)",
+        help="Rank name or 0-based column (0=leaf_id, 1=first rank), or 'all' (default: all)",
     )
-    p_ana.add_argument("--min-clade-size", type=int, default=2, help="Min leaves per taxon in --tax evaluation")
-    p_ana.add_argument("--shattered-cut", type=float, default=0.80, help="Best-F1 threshold for shattered-clade anatomy")
-    p_ana.add_argument("--truth", type=Path, default=None, help="Reference truth Newick for stratified RF accuracy")
-    p_ana.add_argument("--mid-frac", type=float, default=0.01, help="Shallow/mid relative depth boundary (default: 0.01)")
-    p_ana.add_argument("--deep-frac", type=float, default=0.05, help="Mid/deep relative depth boundary (default: 0.05)")
-    p_ana.add_argument("--mid-cut", type=int, default=None, help="Optional absolute shallow/mid split-size boundary")
-    p_ana.add_argument("--deep-cut", type=int, default=None, help="Optional absolute mid/deep split-size boundary")
-    p_ana.add_argument("--no-tbe", action="store_true", help="Skip Perturbation-TBE rogue-leaf check on mid/deep splits")
-    p_ana.add_argument("--convergence", action="store_true", help="Compute K-replicate subsampling convergence curve")
-    p_ana.add_argument("--no-itol", action="store_true", help="Skip exporting iTOL visualization annotation files")
-    p_ana.add_argument(
+    g_ana_adv.add_argument("--min-clade-size", type=int, default=2, help="Min leaves per taxon in --tax evaluation")
+    g_ana_adv.add_argument("--shattered-cut", type=float, default=0.80, help="Best-F1 threshold for shattered-clade anatomy")
+    g_ana_adv.add_argument("--min-novel-size", type=int, default=3,
+                           help="Min unclassified leaves to call a candidate novel clade (default: 3)")
+    g_ana_adv.add_argument("--mid-frac", type=float, default=0.01, help="Shallow/mid relative depth boundary (default: 0.01)")
+    g_ana_adv.add_argument("--deep-frac", type=float, default=0.05, help="Mid/deep relative depth boundary (default: 0.05)")
+    g_ana_adv.add_argument("--mid-cut", type=int, default=None, help="Optional absolute shallow/mid split-size boundary")
+    g_ana_adv.add_argument("--deep-cut", type=int, default=None, help="Optional absolute mid/deep split-size boundary")
+    g_ana_adv.add_argument("--tbe-max-ebc", type=float, default=None,
+                           help="Max EBC threshold for Perturbation-TBE on mid/deep splits (default: < ebc_green)")
+    g_ana_adv.add_argument("--no-tbe", action="store_true", help="Skip Perturbation-TBE rogue-leaf check on mid/deep splits")
+    g_ana_adv.add_argument(
         "--itol-scope",
         choices=["auto", "all", "mid_deep_and_red"],
         default="auto",
-        help="Branch scope for iTOL traffic-light export (default: auto)",
+        help="Branch scope when --itol is enabled (default: auto)",
     )
-    p_ana.add_argument("-t", "--threads", type=int, default=None, help="Threads for native C++ diagnostics")
-    p_ana.add_argument("-o", "--output", type=Path, default=None, help="Output directory for TSVs, iTOL & report.md")
-    p_ana.add_argument("-q", "--quiet", action="store_true", help="Suppress non-JSON progress messages on stderr")
+    g_ana_adv.add_argument("-t", "--threads", type=int, default=None, help="Threads for native C++ diagnostics")
+    g_ana_adv.add_argument("-q", "--quiet", action="store_true", help="Suppress non-JSON progress messages on stderr")
 
     # 3. check
     check = sub.add_parser("check", help="Inspect tool identities and CPU and GPU readiness")
@@ -259,11 +319,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
 
-def _warn_if_consensus_analyzed_as_sh(target_tree: Path, diag_dir: Optional[Path], quiet: bool) -> None:
-    """Warn if `analyze` is run with default `--support-kind sh` on a consensus tree carrying EBC labels."""
-    if quiet:
-        return
-    looks_ebc = False
+def _looks_like_ebc(target_tree: Path, diag_dir: Optional[Path]) -> bool:
+    """Return True if target tree internal labels match replicate EBC frequencies rather than SH supports."""
     edges_tsv = (diag_dir / "edges_diagnostics.tsv") if diag_dir is not None else None
     if edges_tsv is not None and edges_tsv.is_file():
         labeled = 0
@@ -280,13 +337,16 @@ def _warn_if_consensus_analyzed_as_sh(target_tree: Path, diag_dir: Optional[Path
                     if abs(sh - ebc) <= 1e-3:
                         matched += 1
         if labeled >= 3 and matched / labeled >= 0.90:
-            looks_ebc = True
-    elif target_tree.name.lower() in ("superphylo.nwk", "consensus.nwk", "consensus_raw.nwk", "consensus_mllen_ebc.nwk"):
-        looks_ebc = True
-    if looks_ebc:
+            return True
+    return target_tree.name.lower() in _CONSENSUS_FILENAMES
+
+
+def _warn_if_consensus_analyzed_as_sh(target_tree: Path, diag_dir: Optional[Path], quiet: bool) -> None:
+    """Warn if `analyze` is run with explicit `--support-kind sh` on a consensus tree carrying EBC labels."""
+    if not quiet and _looks_like_ebc(target_tree, diag_dir):
         log_warning(
             f"Internal labels in {target_tree.name} appear to be consensus EBC frequencies rather than "
-            "independent SH supports. Re-run with --support-kind ebc to avoid misleading Gold/Red-SH counts.",
+            "independent SH supports. Re-run with --support-kind ebc (or auto) to avoid misleading Gold/Red-SH counts.",
             quiet=quiet,
         )
 
@@ -299,6 +359,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         return int(args.strict and (not info["ready_end_to_end"] or bool(info["errors"])))
 
     if args.command == "analyze":
+        if args.target is not None and args.tree is not None:
+            raise ValueError("Provide either positional target or --tree, not both")
+        raw_target: Optional[Path] = args.target if args.target is not None else args.tree
+        if raw_target is None:
+            raise ValueError("`superphylo analyze` requires a tree file or a completed `superphylo run` directory")
         if not 0 <= args.mid_frac < args.deep_frac <= 1:
             raise ValueError("Require 0 <= --mid-frac < --deep-frac <= 1")
         if (args.mid_cut is not None or args.deep_cut is not None) and not (
@@ -306,93 +371,222 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise ValueError("Supply both --mid-cut and --deep-cut with 0 < mid < deep")
         if args.min_clade_size < 1 or not 0 <= args.shattered_cut <= 1:
             raise ValueError("Require --min-clade-size >= 1 and --shattered-cut in [0, 1]")
+        if args.min_novel_size < 2:
+            raise ValueError("Require --min-novel-size >= 2")
+        if args.tbe_max_ebc is not None and not 0 <= args.tbe_max_ebc <= 1:
+            raise ValueError("Require --tbe-max-ebc in [0, 1]")
         tools = ToolPaths.discover()
         if tools.errors:
             raise ValueError(", ".join(tools.errors.values()))
-        out_dir: Optional[Path] = args.output
-        if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
 
         def progress(message):
             log_progress(f"[analyze] {message}", quiet=args.quiet)
 
-        progress(f"Reading {args.tree}")
-        result: Dict = {"output_tree": str(args.tree), "support_kind": args.support_kind}
-        rep_paths: Optional[List[Path]] = None
-        if args.replicates is not None:
-            rep_paths = _expand_tree_args(args.replicates)
-            diag_out = (out_dir / "diagnostics") if out_dir is not None else None
-            progress(f"Checking {len(rep_paths)} replicate trees")
-            result["diagnostics"] = run_diagnostics(
-                args.tree,
-                rep_paths,
-                out_dir=diag_out,
-                support_kind=args.support_kind,
-                mid_frac=args.mid_frac,
-                deep_frac=args.deep_frac,
-                compute_tbe=not args.no_tbe,
-                threads=args.threads,
-                diag_bin=tools.superphylo_diag,
-            )
-            if args.support_kind == "sh":
-                _warn_if_consensus_analyzed_as_sh(args.tree, diag_out, args.quiet)
-            if out_dir is not None and not args.no_itol and diag_out is not None:
-                itol_files = export_itol_annotations(
-                    diag_out,
-                    out_dir / "itol",
-                    n_leaves=result["diagnostics"]["n_leaves"],
-                    scope=args.itol_scope,
-                    support_kind=args.support_kind,
-                )
-                if itol_files:
-                    result["itol"] = itol_files
-                nhx_path = export_nhx_tree(args.tree, diag_out, out_dir / "nhx" / "annotated.nhx")
-                if nhx_path is not None:
-                    result["nhx"] = str(nhx_path)
-            if args.convergence:
-                conv_work = (out_dir / "work_convergence") if out_dir is not None else Path("work_convergence")
-                conv_tsv = (out_dir / "convergence.tsv") if out_dir is not None else None
-                progress("Computing convergence")
-                result["convergence"] = convergence_curve(
-                    rep_paths,
-                    conv_work,
-                    threads=args.threads,
-                    out_tsv=conv_tsv,
-                )
-        else:
-            result["topology"] = inspect_tree(args.tree)
+        # Resolve target: either a completed `superphylo run` output directory or a single Newick tree
+        run_dir: Optional[Path] = None
+        target_tree: Path = raw_target
+        id_map_tsv: Optional[Path] = None
+        seq_stats: Optional[Dict[str, Dict]] = None
+        auto_reps: Optional[List[Path]] = None
 
-        if args.truth is not None:
-            progress("Comparing reference tree")
-            result["benchmark"] = evaluate_against_reference(
-                args.tree,
-                args.truth,
-                mid_frac=args.mid_frac,
-                deep_frac=args.deep_frac,
-                mid_cut=args.mid_cut,
-                deep_cut=args.deep_cut,
-                diag_bin=tools.superphylo_diag,
-            )
-        if args.tax is not None:
-            progress("Evaluating taxonomy")
-            result["taxonomy"] = evaluate_taxonomy_multi_rank(
-                args.tree,
-                args.tax,
-                tax_col=args.tax_col,
-                min_clade_size=args.min_clade_size,
-                shattered_cut=args.shattered_cut,
-                replicate_trees=rep_paths,
-                out_dir=(out_dir / "taxonomy") if out_dir is not None else None,
-                threads=args.threads,
-                diag_bin=tools.superphylo_diag,
-            )
+        if raw_target.is_dir():
+            run_dir = raw_target
+            cons_cand = run_dir / "superphylo.nwk"
+            if not cons_cand.is_file():
+                raise ValueError(f"No superphylo.nwk found in run directory: {run_dir}")
+            target_tree = cons_cand
+            if args.replicates is None:
+                prev_sum = (
+                    read_json(run_dir / "supplementary" / "summary.json")
+                    or read_json(run_dir / "summary.json")
+                )
+                tfiles = [Path(p) for p in (prev_sum.get("tree_files") or []) if Path(p).is_file()]
+                if not tfiles:
+                    tfiles = sorted((run_dir / "work" / "trees").glob("*.nwk"))
+                if tfiles:
+                    auto_reps = tfiles
+            id_cand = run_dir / "work" / "qc" / "id_map.tsv"
+            if id_cand.is_file():
+                id_map_tsv = id_cand
+            stats_cand = run_dir / "work" / "qc" / "seq_stats.tsv"
+            if stats_cand.is_file() and args.fasta is None:
+                seq_stats = load_seq_stats_tsv(stats_cand) or None
 
+        out_dir: Optional[Path] = args.output
         if out_dir is not None:
-            progress(f"Writing report to {out_dir}")
-            diag_dir = (out_dir / "diagnostics") if rep_paths else None
-            report_md = generate_markdown_report(result, out_dir / "report.md", diag_dir=diag_dir)
-            result["report_md"] = str(report_md)
-            write_json_atomic(out_dir / "summary.json", result)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+        progress(f"Reading {target_tree}")
+        viz_dir = (out_dir / "visualization") if out_dir is not None else None
+        supp_dir = (out_dir / "supplementary") if out_dir is not None else None
+        do_itol = bool(args.itol and not args.no_itol)
+
+        eff_support_kind = args.support_kind
+        if eff_support_kind == "auto":
+            eff_support_kind = "ebc" if (run_dir is not None or target_tree.name.lower() in _CONSENSUS_FILENAMES) else "sh"
+
+        result: Dict = {"output_tree": str(target_tree), "support_kind": eff_support_kind}
+        rep_paths: Optional[List[Path]] = None
+
+        with tempfile.TemporaryDirectory(prefix="sp_ana_stage_") as tmp_td:
+            tmp_root = Path(tmp_td)
+            if args.replicates is not None:
+                rep_paths = _expand_tree_args(args.replicates)
+            elif auto_reps is not None:
+                if id_map_tsv is not None:
+                    restored_dir = tmp_root / "reps_restored"
+                    restored_dir.mkdir(parents=True, exist_ok=True)
+                    rep_paths = []
+                    for idx, rp in enumerate(auto_reps):
+                        dst = restored_dir / f"{idx:03d}_{rp.name}"
+                        restore_leaf_ids(rp, id_map_tsv, dst)
+                        rep_paths.append(dst)
+                else:
+                    rep_paths = auto_reps
+
+            diag_stage = (tmp_root / "diag") if rep_paths is not None else None
+
+            if rep_paths is not None:
+                progress(f"Checking {len(rep_paths)} replicate trees")
+                diag_res = run_diagnostics(
+                    target_tree,
+                    rep_paths,
+                    out_dir=diag_stage,
+                    support_kind=eff_support_kind,
+                    mid_frac=args.mid_frac,
+                    deep_frac=args.deep_frac,
+                    tbe_max_ebc=args.tbe_max_ebc,
+                    compute_tbe=not args.no_tbe,
+                    threads=args.threads,
+                    diag_bin=tools.superphylo_diag,
+                )
+                # Under `--support-kind auto`, detect EBC-labeled consensus trees regardless of filename
+                if args.support_kind == "auto" and eff_support_kind == "sh" and _looks_like_ebc(target_tree, diag_stage):
+                    eff_support_kind = "ebc"
+                    result["support_kind"] = "ebc"
+                    diag_res = run_diagnostics(
+                        target_tree,
+                        rep_paths,
+                        out_dir=diag_stage,
+                        support_kind="ebc",
+                        mid_frac=args.mid_frac,
+                        deep_frac=args.deep_frac,
+                        tbe_max_ebc=args.tbe_max_ebc,
+                        compute_tbe=not args.no_tbe,
+                        threads=args.threads,
+                        diag_bin=tools.superphylo_diag,
+                    )
+                elif args.support_kind == "sh":
+                    _warn_if_consensus_analyzed_as_sh(target_tree, diag_stage, args.quiet)
+
+                result["diagnostics"] = diag_res
+                if supp_dir is not None and diag_stage is not None:
+                    supp_dir.mkdir(parents=True, exist_ok=True)
+                    edges_out = supp_dir / "edges.tsv"
+                    shutil.copyfile(diag_stage / "edges_diagnostics.tsv", edges_out)
+                    result["edges_tsv"] = str(edges_out)
+                    if tsv_has_data_rows(diag_stage / "red_flags.tsv"):
+                        rf_out = supp_dir / "red_flags.tsv"
+                        shutil.copyfile(diag_stage / "red_flags.tsv", rf_out)
+                        result["red_flags_tsv"] = str(rf_out)
+                    if tsv_has_data_rows(diag_stage / "rogue_taxa.tsv"):
+                        rog_out = supp_dir / "rogue_taxa.tsv"
+                        shutil.copyfile(diag_stage / "rogue_taxa.tsv", rog_out)
+                        result["rogue_taxa_tsv"] = str(rog_out)
+                if viz_dir is not None and diag_stage is not None:
+                    nhx_path = export_nhx_tree(target_tree, diag_stage, viz_dir / "annotated.nhx")
+                    if nhx_path is not None:
+                        result["nhx"] = str(nhx_path)
+                    if args.dual_support:
+                        dual_nwk = export_dual_support_tree(target_tree, diag_stage, viz_dir / "annotated_ebc_tbe.nwk")
+                        if dual_nwk is not None:
+                            result["dual_support_tree"] = str(dual_nwk)
+                    if do_itol:
+                        itol_files = export_itol_annotations(
+                            diag_stage,
+                            viz_dir / "itol",
+                            n_leaves=result["diagnostics"]["n_leaves"],
+                            scope=args.itol_scope,
+                            support_kind=eff_support_kind,
+                            diag_meta=result["diagnostics"],
+                        )
+                        if itol_files:
+                            result["itol"] = itol_files
+                if args.convergence:
+                    conv_work = tmp_root / "work_convergence"
+                    conv_tsv = (supp_dir / "convergence.tsv") if supp_dir is not None else None
+                    progress("Computing convergence")
+                    result["convergence"] = convergence_curve(
+                        rep_paths,
+                        conv_work,
+                        threads=args.threads,
+                        out_tsv=conv_tsv,
+                    )
+            else:
+                result["topology"] = inspect_tree(target_tree)
+
+            if args.truth is not None:
+                progress("Comparing reference tree")
+                result["benchmark"] = evaluate_against_reference(
+                    target_tree,
+                    args.truth,
+                    mid_frac=args.mid_frac,
+                    deep_frac=args.deep_frac,
+                    mid_cut=args.mid_cut,
+                    deep_cut=args.deep_cut,
+                    diag_bin=tools.superphylo_diag,
+                )
+            edge_taxa = None
+            if args.tax is not None:
+                progress("Evaluating taxonomy")
+                tax_out = (supp_dir / "taxonomy") if supp_dir is not None else None
+                result["taxonomy"] = evaluate_taxonomy_multi_rank(
+                    target_tree,
+                    args.tax,
+                    tax_col=args.tax_col,
+                    min_clade_size=args.min_clade_size,
+                    shattered_cut=args.shattered_cut,
+                    replicate_trees=rep_paths,
+                    out_dir=tax_out,
+                    threads=args.threads,
+                    diag_bin=tools.superphylo_diag,
+                )
+                placement = evaluate_novel_placement_multi_rank(
+                    target_tree,
+                    args.tax,
+                    tax_col=args.tax_col,
+                    diag_dir=diag_stage,
+                    min_novel_size=args.min_novel_size,
+                    out_dir=tax_out,
+                )
+                if placement is not None:
+                    result["placement"] = placement
+                if viz_dir is not None and do_itol:
+                    leaf_names = set(build_leaf_hash_map(target_tree)[0].keys())
+                    colorstrips = export_itol_taxonomy_colorstrips(
+                        args.tax, viz_dir / "itol", tax_col=args.tax_col, leaf_filter=leaf_names,
+                    )
+                    if colorstrips:
+                        result.setdefault("itol", {}).update(colorstrips)
+                if diag_stage is not None:
+                    edge_taxa = summarize_edges_taxonomy(target_tree, diag_stage, args.tax)
+
+            if args.fasta is not None:
+                seq_stats = compute_fasta_seq_stats(args.fasta, zstd_bin=tools.zstd) or None
+
+            if out_dir is not None:
+                progress(f"Writing report to {out_dir}")
+                report_md = generate_markdown_report(
+                    result, out_dir / "report.md",
+                    diag_dir=diag_stage,
+                    edge_taxa=edge_taxa,
+                    consensus_edge_taxa=edge_taxa,
+                    seq_stats=seq_stats,
+                    output_root=out_dir,
+                )
+                result["report_md"] = str(report_md)
+                assert supp_dir is not None
+                write_json_atomic(supp_dir / "summary.json", result)
 
         print(json.dumps(result, indent=2))
         return 0
@@ -418,6 +612,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             sanitize_ids=args.sanitize_ids,
             dedup=args.dedup,
             restore_duplicates=args.restore_duplicates,
+            root_method=args.root,
             outgroup=outgroup,
             tree_engine=args.engine,
             tree_model=args.model,
@@ -433,6 +628,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             collapse_proj=args.collapse_proj,
             refit_branch_lengths=refit,
             taxonomy_path=args.tax,
+            export_itol=args.itol,
+            export_dual_support=args.dual_support,
+            export_single_tree=args.export_single_tree,
             compact_work=args.compact_work,
             keep_work=args.keep_work,
             force=args.force,

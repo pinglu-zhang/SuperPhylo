@@ -74,13 +74,17 @@ jobs:
             --replicates examples/toy_20seq/trees/rep_*.nwk \
             --tax examples/toy_20seq/taxonomy.tsv \
             --truth examples/toy_20seq/truth.nwk \
-            --convergence \
+            --convergence --itol --dual-support \
             -o /tmp/toy_demo_out
           test -s /tmp/toy_demo_out/report.md
-          test -s /tmp/toy_demo_out/summary.json
-          test -s /tmp/toy_demo_out/itol/itol_traffic_light.txt
-          test -s /tmp/toy_demo_out/nhx/annotated.nhx
-          test -s /tmp/toy_demo_out/convergence.tsv
+          test -s /tmp/toy_demo_out/supplementary/summary.json
+          test -s /tmp/toy_demo_out/supplementary/edges.tsv
+          test -s /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
+          test -s /tmp/toy_demo_out/supplementary/red_flags.tsv
+          test -s /tmp/toy_demo_out/visualization/annotated.nhx
+          test -s /tmp/toy_demo_out/visualization/annotated_ebc_tbe.nwk
+          test -s /tmp/toy_demo_out/visualization/itol/itol_traffic_light.txt
+          test -s /tmp/toy_demo_out/supplementary/convergence.tsv
 
       - name: Upload native binaries
         uses: actions/upload-artifact@v4

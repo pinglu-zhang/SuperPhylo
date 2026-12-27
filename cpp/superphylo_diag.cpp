@@ -427,6 +427,7 @@ static int cmd_diagnose(int argc, char **argv) {
     double ebc_green = 0.90;
     double sh_gold = 0.90;
     double tbe_max_frac = 0.05;
+    double tbe_max_ebc = -1.0; // <0 => auto: evaluate all non-green (< ebc_green) mid/deep splits
     int tbe_max_edges = 500;
     bool compute_tbe = true;
     int threads = 0;
@@ -443,6 +444,7 @@ static int cmd_diagnose(int argc, char **argv) {
         else if (a == "--ebc-green" && i + 1 < argc) ebc_green = parse_fraction_arg(a, argv[++i]);
         else if (a == "--sh-gold" && i + 1 < argc) sh_gold = parse_fraction_arg(a, argv[++i]);
         else if (a == "--tbe-max-frac" && i + 1 < argc) tbe_max_frac = parse_fraction_arg(a, argv[++i]);
+        else if (a == "--tbe-max-ebc" && i + 1 < argc) tbe_max_ebc = parse_fraction_arg(a, argv[++i]);
         else if (a == "--tbe-max-edges" && i + 1 < argc) tbe_max_edges = parse_int_arg(a, argv[++i]);
         else if (a == "--no-tbe") compute_tbe = false;
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = parse_int_arg(a, argv[++i]);
@@ -543,6 +545,7 @@ static int cmd_diagnose(int argc, char **argv) {
     vector<string> light(ns);
     vector<int> tbe_candidates;
 
+    const double eff_tbe_max_ebc = (tbe_max_ebc >= 0.0) ? tbe_max_ebc : ebc_green;
     for (int i = 0; i < ns; ++i) {
         ebc[i] = (double)exact_counts[i] / (double)r;
         double rel = (double)target_splits[i].minor_size / (double)n;
@@ -558,13 +561,19 @@ static int cmd_diagnose(int argc, char **argv) {
         } else {
             light[i] = "UNSUPPORTED";
         }
-        if (compute_tbe && tier[i] >= 1 && ebc[i] <= ebc_red + 1e-12 && target_splits[i].minor_size >= 3) {
+        bool tbe_eligible = (tbe_max_ebc >= 0.0)
+            ? (ebc[i] <= eff_tbe_max_ebc + 1e-12)
+            : (ebc[i] < eff_tbe_max_ebc - 1e-12);
+        if (compute_tbe && tier[i] >= 1 && tbe_eligible && target_splits[i].minor_size >= 3) {
             tbe_candidates.push_back(i);
         }
     }
 
-    // Prioritize deepest low-EBC splits for Perturbation-TBE
+    // Prioritize low-EBC (Red/Unsupported) splits first, then yellow mid/deep splits, largest clades first
     sort(tbe_candidates.begin(), tbe_candidates.end(), [&](int a, int b) {
+        bool a_low = (ebc[a] <= ebc_red + 1e-12);
+        bool b_low = (ebc[b] <= ebc_red + 1e-12);
+        if (a_low != b_low) return a_low > b_low;
         if (target_splits[a].minor_size != target_splits[b].minor_size)
             return target_splits[a].minor_size > target_splits[b].minor_size;
         return a < b;
@@ -784,7 +793,8 @@ static int cmd_diagnose(int argc, char **argv) {
        << ",\"sh_red\":" << sh_red
        << ",\"ebc_red\":" << ebc_red
        << ",\"ebc_green\":" << ebc_green
-       << ",\"sh_gold\":" << sh_gold << ",\"tbe_max_frac\":" << tbe_max_frac << "}"
+       << ",\"sh_gold\":" << sh_gold << ",\"tbe_max_frac\":" << tbe_max_frac
+       << ",\"tbe_max_ebc\":" << eff_tbe_max_ebc << "}"
        << fixed << setprecision(4)
        << ",\"tiers\":{";
     for (int ti = 0; ti < 3; ++ti) {
@@ -1531,7 +1541,7 @@ int main(int argc, char **argv) {
             const map<string, string> usage = {
                 {"diagnose", "--tree TREE --replicates TREE... [--out-dir DIR] [--support-kind sh|ebc|bootstrap|unknown]\n"
                              "  [--mid-frac F] [--deep-frac F] [--sh-red F] [--ebc-red F] [--ebc-green F] [--sh-gold F]\n"
-                             "  [--no-tbe] [--tbe-max-frac F] [--tbe-max-edges N] [--threads N]"},
+                             "  [--no-tbe] [--tbe-max-frac F] [--tbe-max-ebc F] [--tbe-max-edges N] [--threads N]"},
                 {"taxonomy", "--tree TREE --tax TSV [--col NAME|INDEX] [--details TSV] [--out JSON]\n"
                              "  [--min-size N] [--shattered-cut F] [--replicates TREE...] [--threads N]\n"
                              "  Columns are 0-based. Column 0 holds leaf IDs. The first rank is column 1."},

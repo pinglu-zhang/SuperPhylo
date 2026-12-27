@@ -41,12 +41,12 @@ The diagnostic program matches bipartitions using 128-bit split keys.
 
 | Stage | Module | Responsibilities |
 | :--- | :--- | :--- |
-| **1. Input QC** | `qc.py` | Streaming FASTA/gzip/zstd inspection, protein/nucleotide alphabet detection, duplicate/unsafe Newick ID detection, reversible ID sanitization (`id_map.tsv`), optional exact-sequence deduplication (`dedup_map.tsv`). |
+| **1. Input QC** | `qc.py` | Streaming FASTA/gzip/zstd inspection, protein/nucleotide alphabet detection, per-sequence length/ambiguity stats (`seq_stats.tsv`), duplicate/unsafe Newick ID detection, reversible ID sanitization (`id_map.tsv`), optional exact-sequence deduplication (`dedup_map.tsv`). |
 | **2. Stratified MSA** | `msa.py` | Runs `-super5` by default or `-align` per seed and permutation (`none_0` + 4 permutations × 6 seeds for `K=25`; first 9 entries for `--preset fast`). Only Super5 receives explicit alphabet flags. |
 | **3. Streaming Trim** | `trim.py` | Wraps `superphylo-diag trim` (with pure-Python fallback) for `gap90` filtering on plain, `.gz`, or `.zst` alignments. |
 | **4. Replicate ML Trees** | `tree.py` | Drives `SuperFastTree` / `VeryFastTree` with auto protein/DNA models (`-lg` / `-nt -gtr`), multi-GPU `CUDA_VISIBLE_DEVICES` work queues or multi-worker CPU scheduling, `/dev/shm` staging, atomic checkpoints, and per-replicate log archiving. |
-| **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support` (preserving EBC values), and reversible original leaf-ID restoration (`restore_leaf_ids`). |
-| **6. Analysis** | `analysis/` | Diagnostics, multi-rank taxonomy, reference comparisons, convergence curves, Markdown/JSON reports, iTOL overlays, and offline NHX export. |
+| **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support`, optional `midpoint`/`minvar`/`outgroup`/`outgroup-tolerant` rooting, and reversible original leaf-ID restoration (`restore_leaf_ids`). |
+| **6. Analysis** | `analysis/` | Stratified EBC/SH/TBE diagnostics, rogue-taxon QC attribution, multi-rank taxonomy monophyly & novel-sequence placement (`placement.py`), reference comparisons, convergence curves, lean `visualization/` (`superphylo.nhx`, opt-in `--itol` & `--dual-support`) and `supplementary/` non-empty tables. |
 
 ---
 
@@ -64,7 +64,7 @@ SuperPhylo/
 │   ├── runner.py                 # Subprocess runner with log archiving, progress logging & atomic JSON
 │   ├── pipeline.py               # 6-stage orchestrator
 │   ├── qc.py / msa.py / trim.py / tree.py / consensus.py
-│   └── analysis/                 # diagnostics.py, taxonomy.py, benchmark.py, convergence.py, topology.py, rogue.py, report.py
+│   └── analysis/                 # diagnostics.py, taxonomy.py, placement.py, benchmark.py, convergence.py, topology.py, rogue.py, report.py
 ├── examples/toy_20seq/           # 20-taxon example (seqs, taxonomy, truth, 6 replicate trees)
 ├── docs/                         # Usage, installation, diagnostics, and validation guides
 ├── tests/test_smoke.py           # Automated unit & end-to-end integration test suite

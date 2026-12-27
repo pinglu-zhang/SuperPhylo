@@ -142,8 +142,8 @@ Each file supplies one replicate. Directories are scanned in sorted order for `.
 - **Exact-Sequence Deduplication (`--dedup` and `--restore-duplicates`)**:
   - By default, `--dedup` retains only the first member of each group of identical sequences as a tree leaf and writes `work/qc/dedup_map.tsv`. Add `--restore-duplicates` to graft identical sequences back onto `superphylo.nwk` as zero-length sister tips after consensus construction.
   - Use original IDs in `--tax`. The pipeline maps them to working IDs for all replicate trees. Diagnostic tables and iTOL annotations use the final representative leaf IDs.
-- **Outgroup Rooting (`--outgroup`)**:
-  - Pass comma-separated leaf IDs (e.g. `--outgroup TaxonA` or `--outgroup TaxonA,TaxonB`) to root `superphylo.nwk` (and `single_tree.nwk` when monophyletic) before diagnostics and iTOL export, keeping unrooted splits and branch lengths intact.
+- **Tree Rooting (`--root` and `--outgroup`)**:
+  - Pass `--root midpoint` (exact `O(V)` diameter midpoint) or `--root minvar` (exact `O(V)` minimum root-to-tip variance) when no outgroup is available, or pass `--outgroup TaxonA,TaxonB` (strict monophyletic outgroup by default; add `--root outgroup-tolerant` to fall back to the optimal outgroup Clade-F1 separating edge when outgroups are non-monophyletic). Rooting runs before diagnostics and NHX/iTOL export while preserving all unrooted splits (`nRF = 0`).
 - **Streaming Gap Trimming (`--max-gap 0.90`, default)**:
   - Use a fraction in [0, 1]. The native `superphylo-diag trim` command reads the alignment twice and retains columns with at most 90% gaps by default.
 - **`/dev/shm` Staging (`--no-shm` to disable)**:
@@ -167,63 +167,51 @@ Set `SUPERPHYLO_DEBUG=1` or use `--debug` for a traceback.
 
 ## 7. Output from `superphylo run`
 
-This layout shows a complete FASTA run with at least two replicate trees. `--msa` skips QC and raw alignment generation.
+Outputs are deliberately lean. Only the two primary deliverables (`superphylo.nwk` and `report.md`) sit at the root, one offline viewing tree (`superphylo.nhx`) sits in `visualization/`, and `supplementary/` writes only non-empty tables (no empty files or temporary lists). Pass `--itol`, `--dual-support`, or `--export-single-tree` when extra plotting or comparison files are needed.
 
 ```text
 <out_dir>/
-├── superphylo.nwk                  # Final SuperMRE consensus tree (retained sequence IDs, branch lengths & EBC labels)
-├── single_tree.nwk                 # Single-tree representative (first replicate with restored leaf IDs & SH supports)
-├── summary.json                    # Machine-readable QC, consensus, diagnostics, taxonomy & timing summary
-├── report.md                       # Markdown diagnostic report (with LCA leaf pairs for Red-SH splits)
-├── diagnostics/
-│   ├── consensus/                  # EBC labels, no independent SH support
-│   └── single_tree/                # SH-like supports from the first ML tree
-├── itol/
-│   ├── itol_traffic_light.txt      # iTOL v5 TREE_COLORS branch-color overlay for superphylo.nwk
-│   ├── itol_ebc_labels.txt         # Optional, for eligible branches
-│   ├── itol_rogue_bars.txt         # Optional, when transfers were attributed
-│   └── single_tree/                # iTOL v5 GOLD & RED_SH overlays for single_tree.nwk
-├── nhx/
-│   ├── superphylo.nhx              # Offline NHX-annotated consensus tree (FigTree / Dendroscope / ggtree)
-│   └── single_tree.nhx             # Offline NHX-annotated single-tree representative (with Gold/Red-SH)
-├── taxonomy/                       # Created when --tax is supplied
-│   └── taxonomy_<rank>.tsv         # Per-taxon F1, ensemble monophyly & shattered-clade anatomy
-└── work/
-    ├── run_config.json             # Exact resolved binaries, flags & replicate specs
-    ├── supermre_edges.tsv          # Per-edge exact EBC & landmark projection support from supermre
-    ├── supermre_stats.json         # Consensus split counts, collapsed splits & runtime
-    ├── qc/                         # input_qc.json, sanitized FASTA, id_map.tsv, dedup_map.tsv
-    ├── msa/raw/                    # <rep>.afa and checkpoints. Raw files are normally removed after trim.
-    ├── msa/trimmed/                # Trimmed replicate MSAs + trim stats
-    ├── trees/                      # Individual replicate ML trees (<rep>.nwk + checkpoints)
-    ├── consensus_raw.nwk           # Before optional length refit and ID restoration
-    └── logs/                       # msa/, trees/ and optional refit.log
+├── superphylo.nwk                     # PRIMARY: Final SuperMRE consensus tree (standard Newick with EBC labels & branch lengths)
+├── report.md                          # PRIMARY: Concise pyramid diagnostic report
+│
+├── visualization/                     # Tree viewing package
+│   ├── superphylo.nhx                 # Default offline NHX tree (tier/EBC/TBE/light; FigTree / Dendroscope / R ggtree)
+│   ├── superphylo_ebc_tbe.nwk         # [optional: --dual-support] Dual EBC/TBE branch-labeled tree
+│   └── itol/                          # [optional: --itol] iTOL v5 overlays (traffic lights, labels, rogue bars, taxonomy colorstrips)
+│
+├── supplementary/                     # Minimal non-empty tables & machine JSON
+│   ├── summary.json                   # Complete machine-readable summary JSON
+│   ├── edges.tsv                      # Primary consensus per-edge EBC, Perturbation-TBE, tier, length & LCA table
+│   ├── rogue_taxa.tsv                 # [written only when rogues are detected] Ranked rogue transfer leaves
+│   ├── red_flags.tsv                  # [written only when single-tree Red-SH splits are detected] High-SH false-confidence splits
+│   ├── single_tree.nwk                # [optional: --export-single-tree] Restored first-replicate ML tree
+│   └── taxonomy/                      # [written only when --tax is supplied] Monophyly/F1, shattered clades & novel placement
+│
+└── work/                              # Internal checkpoints, QC stats (seq_stats.tsv), replicate MSAs/trees & logs
 ```
 
-In `summary.json`, the top-level `support_kind` is `ebc` for the SuperMRE consensus. The `diagnostics_single_tree` section uses `sh`.
-
-Both diagnostic folders contain `edges_diagnostics.tsv`, `depth_summary.tsv`, `red_flags.tsv` and `diagnostics_summary.json`. Native TBE analysis also writes `rogue_taxa.tsv`. For standalone analysis of a SuperMRE consensus, use `superphylo analyze --support-kind ebc`. The default `sh` applies to single ML trees.
+In `supplementary/summary.json`, the top-level `support_kind` is `ebc` for the SuperMRE consensus, while `diagnostics_single_tree` audits the first-replicate ML tree (`work/trees/none_0.nwk`) with `sh`.
 
 ## 8. Output from `superphylo analyze`
 
-With `-o analysis_out` the target stays at its input path. Without `-o` the summary goes to stdout. Convergence still uses a working directory.
+With `-o analysis_out` the target stays at its input path. Without `-o` the summary goes to stdout.
 
 ```text
 analysis_out/
-├── summary.json
-├── report.md
-├── diagnostics/                 # With --replicates, one target
-│   ├── edges_diagnostics.tsv
-│   ├── depth_summary.tsv
-│   ├── red_flags.tsv
-│   ├── diagnostics_summary.json
-│   └── rogue_taxa.tsv           # Native TBE only
-├── itol/                        # With replicates unless --no-itol
-├── taxonomy/taxonomy_<rank>.tsv # With --tax
-├── convergence.tsv              # With --replicates and --convergence
-└── work_convergence/            # Prefix consensus trees
+├── report.md                          # PRIMARY diagnostic report
+├── visualization/
+│   ├── annotated.nhx                  # Default offline NHX tree (with --replicates)
+│   ├── annotated_ebc_tbe.nwk          # [optional: --dual-support]
+│   └── itol/                          # [optional: --itol]
+└── supplementary/
+    ├── summary.json
+    ├── edges.tsv                      # Per-edge diagnostic table (with --replicates)
+    ├── rogue_taxa.tsv                 # [non-empty only]
+    ├── red_flags.tsv                  # [non-empty only]
+    ├── taxonomy/                      # [with --tax]
+    └── convergence.tsv                # [with --replicates --convergence]
 ```
 
 Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is the first rank. `--tax-col all` selects every rank. With no header, two columns give rank `taxon` and wider tables use `rank_1`, `rank_2` and so on.
 
-Use `summary.json` to identify current outputs. Reusing a directory can leave earlier optional files on disk. For an independent analysis choose a new output directory.
+Use `supplementary/summary.json` to identify current outputs. For an independent analysis choose a new output directory.

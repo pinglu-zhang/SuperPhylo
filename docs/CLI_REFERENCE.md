@@ -40,7 +40,8 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--sanitize-ids <mode>` | `auto` | Reversibly sanitize Newick-unsafe IDs (`auto`, `always`, `never`) |
 | `--dedup` | off | FASTA only. Keep one representative per identical sequence group and write `work/qc/dedup_map.tsv`. At least four distinct sequences must remain. |
 | `--restore-duplicates` | off | With `--dedup`, graft identical sequences back onto `superphylo.nwk` as zero-length sister tips. |
-| `--outgroup <ids>` | none | Comma-separated outgroup leaf ID(s) used to root output trees before diagnostics and iTOL export. |
+| `--root <method>` | `none` | Tree rooting applied before diagnostics and iTOL/NHX export: `none`, `midpoint`, `minvar`, `outgroup`, or `outgroup-tolerant` (falls back to optimal F1 separating edge if outgroup is non-monophyletic). |
+| `--outgroup <ids>` | none | Comma-separated outgroup leaf ID(s) used to root output trees (implies `--root outgroup` unless `--root outgroup-tolerant` is given). |
 | `--refit` | off (`on` in `accurate`) | Fit ML branch lengths via `-nome -mllen`. For Proj20 multifurcating consensus trees, fits the pre-collapse binary MRE tree and restores the exact collapsed polytomies. |
 | `--model <name>` | `auto` | `auto` (`lg` for protein, `gtr` for nucleotide) or `lg`, `wag`, `jtt`, `gtr`, `jc` |
 | `--device` | `auto` | `auto` uses CUDA per stage when GPU hardware and CUDA builds exist; `gpu` requires CUDA; `cpu` sets `-ext NONE` and rejects `--gpus` |
@@ -55,6 +56,9 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--collapse-exact <int>` | `1` | Max exact replicate count eligible for `SuperMRE` collapse |
 | `--keep-work` | off | Retain uncompressed intermediate raw MSAs |
 | `--compact-work` | off | Remove intermediate trimmed MSAs after consensus/refit completes (keeps checkpoints; mutually exclusive with `--keep-work`) |
+| `--itol` | off | Export optional iTOL v5 overlay files into `visualization/itol/` |
+| `--dual-support` | off | Export optional dual `EBC/TBE` branch-labeled tree (`visualization/superphylo_ebc_tbe.nwk`) |
+| `--export-single-tree` | off | Copy restored first-replicate ML tree to `supplementary/single_tree.nwk` |
 | `--force` | off | Ignore completed checkpoints and rerun from scratch |
 | `-q`, `--quiet` | off | Suppress stage progress logs on `stderr` |
 
@@ -79,28 +83,33 @@ The plan does not read sequence contents or evaluate existing checkpoints. A mis
 
 ### `superphylo analyze`
 
-Analyze a Newick tree, optionally with replicate trees, a reference or a taxonomy table. The JSON field `support_kind` records the selected label type even without replicates.
+Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --tax tax.tsv -o out_ana`) or any Newick tree (`superphylo analyze tree.nwk -r reps/*.nwk -o out_ana`). Support kind is auto-detected (`ebc` vs `sh`) by default.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--tree <nwk>` | *(required)* | Target Newick tree to analyze |
-| `--support-kind` | `sh` | Internal label type. Choose `ebc` for a consensus, `sh` for a single ML tree, `bootstrap` or `unknown` otherwise. Only `sh` enables Gold and Red-SH. |
-| `--replicates <nwk... \| @list>` | none | Replicate Newick trees (or `@trees.list` file, one path per line) |
+| `[target]` | none | Positional `superphylo run` output directory (auto-loads `superphylo.nwk`, replicates & QC) or a Newick tree file |
+| `--tree <nwk>` | none | Target Newick tree file (alternative to positional `[target]`) |
+| `--support-kind` | `auto` | Internal label type: `auto` (detects `ebc` vs `sh`), `sh`, `ebc`, `bootstrap`, or `unknown`. Only `sh` enables Gold and Red-SH. |
+| `-r`, `--replicates <nwk... \| @list>` | auto (`run` dir) | Replicate Newick trees (or `@trees.list` file, one path per line) |
 | `--tax <tsv>` | none | Taxonomy TSV (first column = `leaf_id`, remaining columns = ranks) |
 | `--tax-col` | `all` | Name such as `phylum` or 0-based index (0 is reserved for leaf IDs, 1 is the first rank) |
 | `--min-clade-size <int>` | `2` | Minimum leaves per taxon included in taxonomy scoring |
 | `--shattered-cut <float>` | `0.80` | Clade F1 threshold below which a taxon is flagged as shattered |
+| `--min-novel-size <int>` | `3` | Minimum unclassified leaves to call a candidate novel clade when `--tax` contains unclassified tips |
+| `--fasta <file>` | none | Optional FASTA to cross-attribute rogue taxa with sequence length, relative median length, and ambiguity QC flags |
 | `--truth <nwk>` | none | Reference ground-truth tree for depth-stratified RF/Precision/Recall/F1 |
 | `--mid-frac <float>` | `0.01` | Relative split-size boundary between Shallow and Mid (`1%`) |
 | `--deep-frac <float>` | `0.05` | Relative split-size boundary between Mid and Deep (`5%`) |
 | `--mid-cut <int>` | none | Optional absolute leaf-count boundary for Shallow/Mid (overrides `--mid-frac` in benchmark) |
 | `--deep-cut <int>` | none | Optional absolute leaf-count boundary for Mid/Deep (overrides `--deep-frac` in benchmark) |
+| `--tbe-max-ebc <float>` | `< ebc_green` | Max EBC threshold for Perturbation-TBE on mid/deep splits (by default evaluates both red/low-EBC and yellow splits, prioritizing low-EBC first) |
 | `--no-tbe` | off | Skip Perturbation-TBE rogue-taxon computation |
-| `--convergence` | off | Compute nested `K`-replicate SuperMRE convergence curve (`convergence.tsv`) |
-| `--no-itol` | off | Skip exporting iTOL v5 annotation files under `itol/` |
-| `--itol-scope <mode>` | `auto` | iTOL branch scope: `auto` (`all` if `N<=2000`, else `mid_deep_and_red`), `all`, `mid_deep_and_red` |
+| `--convergence` | off | Compute nested `K`-replicate SuperMRE convergence curve (`supplementary/convergence.tsv`) |
+| `--itol` | off | Export optional iTOL v5 overlay files into `visualization/itol/` |
+| `--dual-support` | off | Export optional dual `EBC/TBE` branch-labeled tree (`visualization/annotated_ebc_tbe.nwk`) |
+| `--itol-scope <mode>` | `auto` | iTOL branch scope when `--itol` is enabled: `auto` (`all` if `N<=2000`, else `mid_deep_and_red`), `all`, `mid_deep_and_red` |
 | `-t`, `--threads <int>` | auto | OpenMP threads for native C++ kernels |
-| `-o`, `--output <dir>` | none | Output directory for TSVs, `itol/`, `report.md`, and `summary.json` |
+| `-o`, `--output <dir>` | none | Output directory (`report.md` at root; `visualization/` for NHX & optional overlays; `supplementary/` for TSVs & `summary.json`) |
 | `-q`, `--quiet` | off | Suppress non-JSON progress logs on `stderr` |
 
 ---

@@ -14,7 +14,7 @@
 
 A colon in an unquoted Newick label can be parsed as a branch-length delimiter (for example `>SG001|contig123:75-340`).
 
-- For FASTA input, `--sanitize-ids auto` maps unsafe IDs to clean tokens during QC and restores the original IDs in `superphylo.nwk` and `single_tree.nwk` (quoting them where Newick requires), recording the mapping in `work/qc/id_map.tsv`.
+- For FASTA input, `--sanitize-ids auto` maps unsafe IDs to clean tokens during QC and restores the original IDs in `superphylo.nwk` (and optional `--export-single-tree`), quoting them where Newick requires and recording the mapping in `work/qc/id_map.tsv`.
 - If you already have quoted IDs in an external Newick tree, both `supermre` and `superphylo-diag` parse single- and double-quoted Newick labels natively.
 
 ---
@@ -60,7 +60,7 @@ By default, `SuperMRE` (`Proj20`) collapses unsupported splits that appear in at
 No. When `Proj20` collapses splits, SuperPhylo fits ML branch lengths (`SuperFastTree -nome -mllen`) on the pre-collapse binary MRE topology (`--binary-out`), contracts the exact collapsed edges back, and transfers EBC supports onto every surviving internal split. See `work/logs/refit.log` for the engine log.
 
 ### Q: Can I run `superphylo analyze` on trees built with IQ-TREE, RAxML-NG, or FastTree?
-Yes. Supply Newick trees with matching unique leaf labels, and specify `--support-kind ebc`, `sh`, `bootstrap`, or `unknown` matching your target tree's branch labels.
+Yes. Run `superphylo analyze target.nwk -r reps/*.nwk -o analysis_out` with matching unique leaf labels; `--support-kind auto` detects consensus `ebc` vs single-tree `sh` automatically, or pass `--support-kind bootstrap`/`unknown` explicitly.
 
 ### Q: How many replicates (`K`) should I use?
 Use `--preset balanced` (`K=25`, default) for publication-grade analyses, or `--preset fast` (`K=9`) for rapid exploratory runs. Pass `--convergence` to `superphylo analyze` to inspect how topology nRF stabilizes as `K` grows (see [DIAGNOSTICS.md](DIAGNOSTICS.md#6-replicate-convergence-curve---convergence)).

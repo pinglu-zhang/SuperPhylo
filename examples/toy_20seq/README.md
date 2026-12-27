@@ -30,5 +30,5 @@ superphylo analyze \
 
 # 3. Inspect the generated Markdown report and top rogue taxa
 cat /tmp/toy_demo_out/report.md
-cat /tmp/toy_demo_out/diagnostics/rogue_taxa.tsv
+cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
 ```

@@ -144,8 +144,11 @@ for attempt in 1 2; do
         --model jtt --tax "$toy/taxonomy.tsv" "${device[@]}" > "$work/run-$attempt.json"
 done
 test -s "$work/demo/work/logs/refit.log"
-test -s "$work/demo/itol/itol_traffic_light.txt"
-python3 - "$work/demo/summary.json" <<'PY'
+test -s "$work/demo/superphylo.nwk"
+test -s "$work/demo/report.md"
+test -s "$work/demo/visualization/superphylo.nhx"
+test -s "$work/demo/supplementary/edges.tsv"
+python3 - "$work/demo/supplementary/summary.json" <<'PY'
 import json
 import sys
 from pathlib import Path

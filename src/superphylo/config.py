@@ -299,6 +299,7 @@ class RunConfig:
     sanitize_ids: str = "auto"  # "auto" | "always" | "never"
     dedup: bool = False
     restore_duplicates: bool = False
+    root_method: str = "none"  # "none" | "midpoint" | "minvar" | "outgroup" | "outgroup-tolerant"
     outgroup: Optional[List[str]] = None
     tree_engine: str = "superfasttree"
     tree_model: str = "auto"  # "auto" (lg for protein, gtr for nt) or explicit model
@@ -314,6 +315,9 @@ class RunConfig:
     collapse_proj: float = 0.20
     refit_branch_lengths: bool = False
     taxonomy_path: Optional[Path] = None
+    export_itol: bool = False
+    export_dual_support: bool = False
+    export_single_tree: bool = False
     replicate_filter: Optional[str] = None
     compact_work: bool = False
     keep_work: bool = False
@@ -338,6 +342,8 @@ class RunConfig:
             raise ValueError("--restore-duplicates requires --dedup")
         if self.compact_work and self.keep_work:
             raise ValueError("--compact-work cannot be combined with --keep-work")
+        if self.root_method not in {"none", "midpoint", "minvar", "outgroup", "outgroup-tolerant"}:
+            raise ValueError("--root must be none, midpoint, minvar, outgroup or outgroup-tolerant")
         if self.outgroup is not None:
             cleaned = [tok.strip() for tok in self.outgroup if tok.strip()]
             if not cleaned:
@@ -345,6 +351,10 @@ class RunConfig:
             if len(cleaned) != len(set(cleaned)):
                 raise ValueError("--outgroup contains duplicate leaf IDs")
             self.outgroup = cleaned
+            if self.root_method in {"midpoint", "minvar"}:
+                raise ValueError(f"--outgroup cannot be combined with --root {self.root_method}")
+        elif self.root_method in {"outgroup", "outgroup-tolerant"}:
+            raise ValueError(f"--root {self.root_method} requires --outgroup")
         ids = parse_gpu_ids(self.gpus)
         if self.requested_device == "cpu":
             if ids:

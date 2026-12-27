@@ -5,13 +5,28 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
+import tempfile
 import threading
+from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 from ..config import ToolPaths
 from ..runner import parse_native_json, run_command, write_json_atomic
 from .topology import build_leaf_hash_map, extract_splits, parse_newick_full
+
+# Colorblind-safe, high-contrast 24-color categorical palette (Okabe-Ito + Tol extended)
+TAXON_PALETTE = [
+    "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9",
+    "#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77",
+    "#CC6677", "#882255", "#AA4499", "#661100", "#6699CC", "#AA4466",
+    "#4477AA", "#228833", "#EE6677", "#EE7733", "#0077BB", "#33BBEE",
+]
+UNCLASSIFIED_SENTINELS = frozenset({
+    "", "unclassified", "unknown", "novel", "na", "n/a", "none", "-", "?",
+    "unassigned", "incertae_sedis", "incertae sedis", "other",
+})
 
 TRAFFIC_LIGHT_COLORS = {
     "GOLD": "#1B7837",        # Deep forest green: EBC >= 90% & SH >= 90%
@@ -266,6 +281,27 @@ def _diagnose_python_fallback(
     return summary
 
 
+def _resolve_edges_tsv(diag_dir: Path) -> Optional[Path]:
+    """Locate the per-edge diagnostics table (`edges.tsv` or legacy `edges_diagnostics.tsv`)."""
+    for name in ("edges.tsv", "edges_diagnostics.tsv"):
+        cand = diag_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def tsv_has_data_rows(path: Path) -> bool:
+    """Return True iff `path` exists and contains at least one non-empty row after its header."""
+    if not path.is_file():
+        return False
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        next(fh, None)  # header
+        for line in fh:
+            if line.strip():
+                return True
+    return False
+
+
 def run_diagnostics(
     target_nwk: Path,
     rep_trees: List[Path],
@@ -278,6 +314,7 @@ def run_diagnostics(
     ebc_red: float = 0.20,
     ebc_green: float = 0.90,
     sh_gold: float = 0.90,
+    tbe_max_ebc: Optional[float] = None,
     compute_tbe: bool = True,
     threads: Optional[int] = None,
     diag_bin: Optional[Path] = None,
@@ -308,18 +345,21 @@ def run_diagnostics(
             "--sh-gold",
             str(sh_gold),
         ]
+        if tbe_max_ebc is not None:
+            cmd += ["--tbe-max-ebc", str(tbe_max_ebc)]
         if not compute_tbe:
             cmd.append("--no-tbe")
         if threads is not None and threads > 0:
             cmd += ["--threads", str(threads)]
-        if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            list_file = out_dir / "replicates.list"
-            list_file.write_text("\n".join(str(p) for p in rep_trees) + "\n", encoding="utf-8")
-            cmd += ["--out-dir", str(out_dir), "--replicates", f"@{list_file}"]
-        else:
-            cmd += ["--replicates"] + [str(p) for p in rep_trees]
-        res = run_command(cmd, check=True)
+        with tempfile.TemporaryDirectory(prefix="sp_diag_list_") as tmp_td:
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                list_file = Path(tmp_td) / "replicates.list"
+                list_file.write_text("\n".join(str(p) for p in rep_trees) + "\n", encoding="utf-8")
+                cmd += ["--out-dir", str(out_dir), "--replicates", f"@{list_file}"]
+            else:
+                cmd += ["--replicates"] + [str(p) for p in rep_trees]
+            res = run_command(cmd, check=True)
         summary = parse_native_json(res.stdout)
         summary["backend"] = "cpp"
         return summary
@@ -345,17 +385,20 @@ def export_itol_annotations(
     n_leaves: int,
     scope: str = "auto",
     support_kind: Optional[str] = None,
+    diag_meta: Optional[Dict] = None,
 ) -> Dict[str, str]:
-    """Generate drag-and-drop iTOL v5 annotation files from `edges_diagnostics.tsv` & `rogue_taxa.tsv`."""
-    edges_tsv = diag_dir / "edges_diagnostics.tsv"
-    if not edges_tsv.is_file():
+    """Generate drag-and-drop iTOL v5 annotation files from `edges.tsv` / `edges_diagnostics.tsv` & `rogue_taxa.tsv`."""
+    edges_tsv = _resolve_edges_tsv(diag_dir)
+    if edges_tsv is None:
         return {}
     itol_dir.mkdir(parents=True, exist_ok=True)
     eff_scope = ("mid_deep_and_red" if n_leaves > 2000 else "all") if scope == "auto" else scope
 
     exported: Dict[str, str] = {}
     meta_path = diag_dir / "diagnostics_summary.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    meta = diag_meta if diag_meta is not None else (
+        json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    )
     kind = support_kind or meta.get("support_kind", "sh")
     header = f"# SuperPhylo support_kind={kind}"
     thresholds = meta.get("thresholds", {})
@@ -371,6 +414,7 @@ def export_itol_annotations(
         "DATA",
         header,
         legend,
+        "# Note: LCA leaf pairs match the exported tree rooting; re-root via --root before exporting.",
     ]
     label_lines = [
         "DATASET_TEXT",
@@ -404,7 +448,13 @@ def export_itol_annotations(
             if tier in ("mid", "deep") or light == "RED_SH":
                 ebc_pct = float(row["ebc"]) * 100.0
                 sh_val = float(row["sh_support"]) if kind == "sh" else -1.0
-                tag = f"EBC={ebc_pct:.0f}%" if sh_val < 0 else f"EBC={ebc_pct:.0f}%/SH={sh_val*100:.0f}%"
+                tbe_val = float(row.get("pert_tbe", "-1"))
+                if sh_val >= 0.0:
+                    tag = f"EBC={ebc_pct:.0f}%/SH={sh_val*100:.0f}%"
+                elif tbe_val >= 0.0:
+                    tag = f"EBC={ebc_pct:.0f}%/TBE={tbe_val*100:.0f}%"
+                else:
+                    tag = f"EBC={ebc_pct:.0f}%"
                 if light == "RED_SH":
                     tag = "RED:" + tag
                 label_lines.append(f"{node_spec}\t{tag}\t0.5\t{col}\tbold\t0.8\t0")
@@ -462,8 +512,8 @@ def export_nhx_tree(
     out_nhx: Path,
 ) -> Optional[Path]:
     """Export an offline NHX-annotated Newick tree (for FigTree, Dendroscope, ggtree::read.nhx)."""
-    edges_tsv = diag_dir / "edges_diagnostics.tsv"
-    if not target_nwk.is_file() or not edges_tsv.is_file():
+    edges_tsv = _resolve_edges_tsv(diag_dir)
+    if not target_nwk.is_file() or edges_tsv is None:
         return None
     root, children, labels, supports, lengths = parse_newick_full(target_nwk)
     n_nodes = len(children)
@@ -517,6 +567,9 @@ def export_nhx_tree(
             tbe_v = float(row.get("pert_tbe", "-1"))
             if tbe_v >= 0.0:
                 fields.append(f"tbe={tbe_v:.4f}")
+            tbe_tol_v = float(row.get("pert_tbe_tol", "-1"))
+            if tbe_tol_v >= 0.0:
+                fields.append(f"tbe_tol={tbe_tol_v:.4f}")
             nhx_comments[u] = "[&&NHX:" + ":".join(fields) + "]"
             n_annotated += 1
 
@@ -553,3 +606,309 @@ def export_nhx_tree(
     tmp.write_text("".join(parts), encoding="utf-8")
     tmp.replace(out_nhx)
     return out_nhx
+
+
+def export_dual_support_tree(
+    target_nwk: Path,
+    diag_dir: Path,
+    out_nwk: Path,
+) -> Optional[Path]:
+    """Export a plain Newick tree whose internal node labels carry dual `EBC/TBE` values.
+
+    Example labels: `0.67/0.93` (evaluated Perturbation-TBE), `1.00/1.00` (unanimous split),
+    or `0.83/-` (TBE not evaluated). Directly readable by FigTree, iTOL, and ggtree.
+    """
+    edges_tsv = _resolve_edges_tsv(diag_dir)
+    if not target_nwk.is_file() or edges_tsv is None:
+        return None
+    root, children, labels, supports, lengths = parse_newick_full(target_nwk)
+    n_nodes = len(children)
+
+    parent = [-1] * n_nodes
+    depth = [0] * n_nodes
+    leaf_node: Dict[str, int] = {}
+    stack = [root]
+    while stack:
+        u = stack.pop()
+        if not children[u]:
+            leaf_node[labels[u]] = u
+        else:
+            for v in children[u]:
+                parent[v] = u
+                depth[v] = depth[u] + 1
+                stack.append(v)
+
+    def lca(a: int, b: int) -> int:
+        while depth[a] > depth[b]:
+            a = parent[a]
+        while depth[b] > depth[a]:
+            b = parent[b]
+        while a != b:
+            a = parent[a]
+            b = parent[b]
+        return a
+
+    dual_sup: List[Optional[str]] = list(supports)
+    n_annotated = 0
+    with edges_tsv.open("r", encoding="utf-8", errors="replace") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            la = (row.get("lca_leaf_a") or "").strip()
+            lb = (row.get("lca_leaf_b") or "").strip()
+            na = leaf_node.get(la)
+            nb = leaf_node.get(lb)
+            if na is None or nb is None or na == nb:
+                continue
+            u = lca(na, nb)
+            if u == root or not children[u]:
+                continue
+            ebc_v = float(row.get("ebc", "0"))
+            tbe_v = float(row.get("pert_tbe", "-1"))
+            if tbe_v >= 0.0:
+                dual_sup[u] = f"{ebc_v:.2f}/{tbe_v:.2f}"
+            elif ebc_v >= 1.0 - 1e-9:
+                dual_sup[u] = "1.00/1.00"
+            else:
+                dual_sup[u] = f"{ebc_v:.2f}/-"
+            n_annotated += 1
+
+    if n_annotated == 0:
+        return None
+
+    parts: List[str] = []
+    wstack: List[List[int]] = [[root, 0]]
+    while wstack:
+        top = wstack[-1]
+        u, idx = top[0], top[1]
+        if not children[u]:
+            parts.append(_quote_nhx_label(labels[u]))
+            if lengths[u] is not None:
+                parts.append(":" + lengths[u])
+            wstack.pop()
+        elif idx == len(children[u]):
+            parts.append(")")
+            if u != root:
+                if dual_sup[u] is not None:
+                    parts.append(dual_sup[u])
+                if lengths[u] is not None:
+                    parts.append(":" + lengths[u])
+            wstack.pop()
+        else:
+            parts.append("(" if idx == 0 else ",")
+            top[1] += 1
+            wstack.append([children[u][idx], 0])
+    parts.append(";\n")
+    out_nwk.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_nwk.with_suffix(f"{out_nwk.suffix}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text("".join(parts), encoding="utf-8")
+    tmp.replace(out_nwk)
+    return out_nwk
+
+
+def export_itol_taxonomy_colorstrips(
+    taxonomy_tsv: Path,
+    itol_dir: Path,
+    *,
+    tax_col: str = "all",
+    leaf_filter: Optional[Set[str]] = None,
+    max_legend_taxa: int = 24,
+) -> Dict[str, str]:
+    """Export one iTOL v5 DATASET_COLORSTRIP file per rank in `taxonomy_tsv`."""
+    from .taxonomy import _inspect_taxonomy_columns, _rank_index, load_taxonomy_tsv
+
+    has_header, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
+    if not rank_names:
+        return {}
+    if tax_col == "all":
+        selected: List[Tuple[str, int]] = [(name, i) for i, name in enumerate(rank_names, start=1)]
+    else:
+        idx = _rank_index(tax_col, rank_names)
+        selected = [(rank_names[idx - 1], idx)]
+
+    itol_dir.mkdir(parents=True, exist_ok=True)
+    exported: Dict[str, str] = {}
+    used_names: Set[str] = set()
+
+    for rname, cidx in selected:
+        mapping = load_taxonomy_tsv(taxonomy_tsv, col_index=cidx, skip_header=has_header)
+        if leaf_filter is not None:
+            mapping = {k: v for k, v in mapping.items() if k in leaf_filter}
+        if not mapping:
+            continue
+
+        counts: Counter = Counter()
+        for val in mapping.values():
+            low = val.strip().lower()
+            if low not in UNCLASSIFIED_SENTINELS:
+                counts[val.strip()] += 1
+        if not counts:
+            continue
+
+        ordered_taxa = [t for t, _ in counts.most_common()]
+        top_taxa = ordered_taxa[:max_legend_taxa]
+        taxon_color: Dict[str, str] = {}
+        for i, t in enumerate(top_taxa):
+            taxon_color[t] = TAXON_PALETTE[i % len(TAXON_PALETTE)]
+
+        has_other = len(ordered_taxa) > max_legend_taxa
+        has_unclass = any(v.strip().lower() in UNCLASSIFIED_SENTINELS for v in mapping.values())
+        legend_labels = list(top_taxa)
+        legend_colors = [taxon_color[t] for t in top_taxa]
+        if has_other:
+            legend_labels.append("Other")
+            legend_colors.append("#BDBDBD")
+        if has_unclass:
+            legend_labels.append("Unclassified")
+            legend_colors.append("#E0E0E0")
+
+        safe_rank = re.sub(r"[^A-Za-z0-9._-]+", "_", rname).strip("._-") or f"rank_{cidx}"
+        cand = safe_rank
+        suffix = 2
+        while cand in used_names:
+            cand = f"{safe_rank}_{suffix}"
+            suffix += 1
+        used_names.add(cand)
+
+        out_file = itol_dir / f"itol_tax_{cand}_colorstrip.txt"
+        lines = [
+            "DATASET_COLORSTRIP",
+            "SEPARATOR TAB",
+            f"DATASET_LABEL\tTaxonomy_{rname}",
+            f"COLOR\t{legend_colors[0]}",
+            f"LEGEND_TITLE\t{rname}",
+            "LEGEND_SHAPES\t" + "\t".join(["1"] * len(legend_labels)),
+            "LEGEND_COLORS\t" + "\t".join(legend_colors),
+            "LEGEND_LABELS\t" + "\t".join(legend_labels),
+            "STRIP_WIDTH\t25",
+            "MARGIN\t5",
+            "SHOW_STRIP_LABELS\t0",
+            "DATA",
+        ]
+        for lid in sorted(mapping):
+            raw = mapping[lid].strip()
+            if raw.lower() in UNCLASSIFIED_SENTINELS:
+                lines.append(f"{lid}\t#E0E0E0\tUnclassified")
+            elif raw in taxon_color:
+                lines.append(f"{lid}\t{taxon_color[raw]}\t{raw}")
+            else:
+                lines.append(f"{lid}\t#BDBDBD\t{raw}")
+        out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        exported[f"tax_{cand}_colorstrip"] = str(out_file)
+
+    return exported
+
+
+def summarize_edges_taxonomy(
+    target_nwk: Path,
+    diag_dir: Path,
+    taxonomy_tsv: Path,
+    *,
+    col_index: int = 1,
+    skip_header: Optional[bool] = None,
+    max_taxa_shown: int = 3,
+) -> Dict[str, str]:
+    """Map each diagnostic `edge_id` to a concise minor-side taxonomic composition string.
+
+    Runs in O(N) over the tree without changing edge TSV schemas.
+    """
+    from .taxonomy import _inspect_taxonomy_columns, load_taxonomy_tsv
+
+    edges_tsv = _resolve_edges_tsv(diag_dir)
+    if not target_nwk.is_file() or edges_tsv is None or not taxonomy_tsv.is_file():
+        return {}
+    if skip_header is None:
+        has_header, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
+        if not rank_names:
+            return {}
+        skip_header = has_header
+    leaf_tax = load_taxonomy_tsv(taxonomy_tsv, col_index=col_index, skip_header=skip_header)
+    if not leaf_tax:
+        return {}
+
+    root, children, labels, _, _ = parse_newick_full(target_nwk)
+    n_nodes = len(children)
+    parent = [-1] * n_nodes
+    depth = [0] * n_nodes
+    leaf_node: Dict[str, int] = {}
+    order: List[int] = []
+    stack = [root]
+    while stack:
+        u = stack.pop()
+        order.append(u)
+        if not children[u]:
+            leaf_node[labels[u]] = u
+        else:
+            for v in children[u]:
+                parent[v] = u
+                depth[v] = depth[u] + 1
+                stack.append(v)
+
+    def lca(a: int, b: int) -> int:
+        while depth[a] > depth[b]:
+            a = parent[a]
+        while depth[b] > depth[a]:
+            b = parent[b]
+        while a != b:
+            a = parent[a]
+            b = parent[b]
+        return a
+
+    # Collect top mid/deep and RED_SH edges (capped at 200 nodes to stay fast on 100k+ trees)
+    cand_rows: List[Dict[str, str]] = []
+    with edges_tsv.open("r", encoding="utf-8", errors="replace") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            if row.get("depth_tier") in ("mid", "deep") or row.get("traffic_light") == "RED_SH":
+                cand_rows.append(row)
+    cand_rows.sort(key=lambda r: (0 if r.get("traffic_light") == "RED_SH" else 1, -int(r.get("clade_size", "0"))))
+    node_to_edges: Dict[int, List[str]] = {}
+    for row in cand_rows:
+        if len(node_to_edges) >= 200:
+            break
+        la = (row.get("lca_leaf_a") or "").strip()
+        lb = (row.get("lca_leaf_b") or "").strip()
+        na, nb = leaf_node.get(la), leaf_node.get(lb)
+        if na is None or nb is None or na == nb:
+            continue
+        u = lca(na, nb)
+        if u != root and children[u]:
+            node_to_edges.setdefault(u, []).append(row["edge_id"])
+
+    if not node_to_edges:
+        return {}
+
+    n_leaves = len(leaf_node)
+    total_tax: Counter = Counter()
+    for lbl in leaf_node:
+        t = leaf_tax.get(lbl, "").strip()
+        total_tax["Unclassified" if t.lower() in UNCLASSIFIED_SENTINELS else t] += 1
+
+    # Iterative postorder subtree sizes & exact counters only for queried nodes via subtree traversal
+    sub_size = [0] * n_nodes
+    for u in reversed(order):
+        if not children[u]:
+            sub_size[u] = 1
+        else:
+            sub_size[u] = sum(sub_size[v] for v in children[u])
+
+    result: Dict[str, str] = {}
+    for u, edge_ids in node_to_edges.items():
+        # Collect leaves in subtree u
+        sub_c: Counter = Counter()
+        st = [u]
+        while st:
+            x = st.pop()
+            if not children[x]:
+                t = leaf_tax.get(labels[x], "").strip()
+                sub_c["Unclassified" if t.lower() in UNCLASSIFIED_SENTINELS else t] += 1
+            else:
+                st.extend(children[x])
+        minor_c = sub_c if sub_size[u] <= n_leaves - sub_size[u] else (total_tax - sub_c)
+        top_items = minor_c.most_common(max_taxa_shown)
+        parts = [f"{t} ({c:,})" for t, c in top_items if c > 0]
+        if len(minor_c) > max_taxa_shown:
+            rest = sum(c for _, c in minor_c.most_common()[max_taxa_shown:])
+            if rest > 0:
+                parts.append(f"+{len(minor_c) - max_taxa_shown} more ({rest:,})")
+        summary_str = " + ".join(parts)
+        for eid in edge_ids:
+            result[eid] = summary_str
+    return result

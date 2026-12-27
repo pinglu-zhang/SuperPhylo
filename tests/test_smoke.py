@@ -21,7 +21,10 @@ from unittest.mock import patch
 
 from superphylo import __version__
 from superphylo.analysis.benchmark import evaluate_against_reference
-from superphylo.analysis.diagnostics import export_itol_annotations, export_nhx_tree, run_diagnostics
+from superphylo.analysis.diagnostics import (export_dual_support_tree, export_itol_annotations,
+                                             export_itol_taxonomy_colorstrips, export_nhx_tree,
+                                             run_diagnostics, summarize_edges_taxonomy)
+from superphylo.analysis.placement import evaluate_novel_placement_multi_rank
 from superphylo.analysis.taxonomy import evaluate_monophyly, evaluate_taxonomy_multi_rank
 from superphylo.analysis.report import generate_markdown_report
 from superphylo.analysis.topology import build_leaf_hash_map, inspect_tree, normalized_rf
@@ -29,9 +32,10 @@ from superphylo.cli import _detect_environment, build_parser, main as cli_main
 from superphylo.config import (REPO_ROOT, RunConfig, ToolPaths, available_cpu_count,
                                parse_gpu_ids, select_replicates, stratified_replicates)
 from superphylo.consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
-                                    restore_leaf_ids, root_tree_on_outgroup, transfer_supports)
+                                    restore_leaf_ids, root_tree, root_tree_midpoint,
+                                    root_tree_minvar, root_tree_on_outgroup, transfer_supports)
 from superphylo.msa import run_msa_ensemble
-from superphylo.qc import run_input_qc
+from superphylo.qc import compute_fasta_seq_stats, load_seq_stats_tsv, run_input_qc
 from superphylo.runner import CommandResult, open_text_stream, parse_native_json, run_command
 from superphylo.pipeline import run_pipeline
 from superphylo.tree import build_model_flags, detect_msa_alphabet, run_tree_ensemble
@@ -51,6 +55,14 @@ class SuperPhyloTestSuite(unittest.TestCase):
             else:
                 for command in ("run", "analyze", "check", "--version"):
                     self.assertIn(command, stdout.getvalue())
+                self.assertNotIn("prune", stdout.getvalue())
+        for subcmd in ("run", "analyze", "check"):
+            out_s, err_s = io.StringIO(), io.StringIO()
+            with self.assertRaises(SystemExit) as ex, redirect_stdout(out_s), redirect_stderr(err_s):
+                cli_main([subcmd, "--help"])
+            self.assertEqual(ex.exception.code, 0)
+            self.assertFalse(err_s.getvalue())
+            self.assertIn(f"superphylo {subcmd}", out_s.getvalue())
 
     def test_default_config_and_p25_schedule(self):
         cfg = RunConfig(output_dir=Path("out"), tools=ToolPaths())
@@ -722,22 +734,27 @@ class SuperPhyloTestSuite(unittest.TestCase):
                     "--truth",
                     str(reps[1]),
                     "--convergence",
+                    "--itol",
                     "-o",
                     str(ana_out),
                 ]
             )
             self.assertEqual(rc, 0)
-            self.assertTrue((ana_out / "summary.json").is_file())
+            self.assertTrue((ana_out / "supplementary" / "summary.json").is_file())
             self.assertTrue((ana_out / "report.md").is_file())
-            self.assertTrue((ana_out / "diagnostics" / "edges_diagnostics.tsv").is_file())
-            self.assertTrue((ana_out / "itol" / "itol_traffic_light.txt").is_file())
-            self.assertTrue((ana_out / "convergence.tsv").is_file())
+            self.assertEqual([p.name for p in ana_out.iterdir() if p.is_file()], ["report.md"])
+            self.assertTrue((ana_out / "supplementary" / "edges.tsv").is_file())
+            self.assertTrue((ana_out / "visualization" / "annotated.nhx").is_file())
+            self.assertTrue((ana_out / "visualization" / "itol" / "itol_traffic_light.txt").is_file())
+            self.assertTrue((ana_out / "supplementary" / "convergence.tsv").is_file())
+            self.assertFalse((ana_out / "supplementary" / "work_convergence").exists())
             report_txt = (ana_out / "report.md").read_text(encoding="utf-8")
             self.assertIn("# SuperPhylo Diagnostic Report", report_txt)
+            self.assertIn("## Executive Summary", report_txt)
             self.assertIn("Top Mid/Deep Red-Flag Splits", report_txt)
-            self.assertIn("Taxonomic Monophyly & Clade Anatomy", report_txt)
+            self.assertIn("Taxonomy & Novel Clades", report_txt)
             self.assertIn("iTOL Visualization Annotations", report_txt)
-            itol_txt = (ana_out / "itol" / "itol_traffic_light.txt").read_text(encoding="utf-8")
+            itol_txt = (ana_out / "visualization" / "itol" / "itol_traffic_light.txt").read_text(encoding="utf-8")
             self.assertIn("TREE_COLORS", itol_txt)
             self.assertIn("#D73027", itol_txt)
 
@@ -1068,7 +1085,8 @@ class SuperPhyloTestSuite(unittest.TestCase):
             for path in (tools.supermuscle, tools.superfasttree):
                 path.chmod(0o755)
             cfg = RunConfig(input_fasta=fa, output_dir=out, tools=tools, taxonomy_path=tax,
-                            dedup=True, replicates=2, strict_binary=True, threads=1)
+                            dedup=True, replicates=2, strict_binary=True, threads=1,
+                            export_itol=True, export_single_tree=True)
             first = run_pipeline(cfg)
             self.assertEqual([first[k] for k in ("input_sequences", "representative_sequences",
                                                 "duplicate_sequences_removed", "output_tree_leaves", "leaf_set")],
@@ -1078,18 +1096,22 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertEqual(first["diagnostics_consensus"]["support_kind"], "ebc")
             self.assertEqual(first["diagnostics_single_tree"]["support_kind"], "sh")
             self.assertEqual(set(build_leaf_hash_map(out / "superphylo.nwk")[0]), {"a:1", "b:2", "c:3", "d:4"})
-            self.assertTrue((out / "single_tree.nwk").is_file())
-            self.assertEqual(set(build_leaf_hash_map(out / "single_tree.nwk")[0]), {"a:1", "b:2", "c:3", "d:4"})
-            self.assertTrue((out / "itol" / "single_tree" / "itol_traffic_light.txt").is_file())
-            self.assertNotIn("SP000", (out / "itol" / "single_tree" / "itol_traffic_light.txt").read_text())
-            for folder in ("consensus", "single_tree"):
-                edges = (out / "diagnostics" / folder / "edges_diagnostics.tsv").read_text()
-                self.assertNotIn("SP000", edges)
-                self.assertRegex(edges, r"[abcd]:[1234]")
-            for path in (out / "itol").glob("*.txt"):
+            # Root must contain ONLY the primary tree + report.md (all secondary outputs in visualization/ & supplementary/)
+            self.assertEqual(sorted(p.name for p in out.iterdir() if p.is_file()), ["report.md", "superphylo.nwk"])
+            single_nwk = out / "supplementary" / "single_tree.nwk"
+            self.assertTrue(single_nwk.is_file())
+            self.assertEqual(set(build_leaf_hash_map(single_nwk)[0]), {"a:1", "b:2", "c:3", "d:4"})
+            edges_txt = (out / "supplementary" / "edges.tsv").read_text()
+            self.assertNotIn("SP000", edges_txt)
+            self.assertRegex(edges_txt, r"[abcd]:[1234]")
+            # Empty tables (0 red flags, 0 rogues) and temp lists must NOT be written
+            self.assertFalse((out / "supplementary" / "red_flags.tsv").exists())
+            self.assertFalse((out / "supplementary" / "rogue_taxa.tsv").exists())
+            self.assertFalse(list((out / "supplementary").rglob("replicates.list")))
+            for path in (out / "visualization" / "itol").glob("*.txt"):
                 self.assertNotIn("SP000", path.read_text())
                 self.assertRegex(path.read_text(), r"[abcd]:[1234]")
-            with (out / "taxonomy/taxonomy_family.tsv").open() as fh:
+            with (out / "supplementary/taxonomy/taxonomy_family.tsv").open() as fh:
                 rows = list(csv.DictReader(fh, delimiter="\t"))
                 self.assertEqual(len(rows), 2)
                 for row in rows:
@@ -1112,11 +1134,11 @@ class SuperPhyloTestSuite(unittest.TestCase):
             run_pipeline(cfg)
             self.assertEqual(calls.read_text().splitlines().count("msa"), 4)
             self.assertEqual(calls.read_text().splitlines().count("tree"), 7)
-            for dirname in ("diagnostics", "itol", "taxonomy"):
+            for dirname in ("visualization", "supplementary"):
                 (out / dirname / "stale").write_text("old output")
             cfg.force = True
             run_pipeline(cfg)
-            for dirname in ("diagnostics", "itol", "taxonomy"):
+            for dirname in ("visualization", "supplementary"):
                 self.assertFalse((out / dirname / "stale").exists())
 
     def test_release_files_and_versions(self):
@@ -1174,20 +1196,22 @@ class SuperPhyloTestSuite(unittest.TestCase):
                     "--truth",
                     str(truth),
                     "--convergence",
+                    "--itol",
                     "--quiet",
                     "-o",
                     str(out_dir),
                 ]
             )
             self.assertEqual(rc, 0)
-            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            summary = json.loads((out_dir / "supplementary" / "summary.json").read_text(encoding="utf-8"))
             self.assertGreater(summary["diagnostics"]["tiers"]["deep"]["red_sh"], 0)
             self.assertIn("phylum", summary["taxonomy"]["ranks"])
             self.assertIn("class", summary["taxonomy"]["ranks"])
             self.assertTrue((out_dir / "report.md").is_file())
-            self.assertTrue((out_dir / "itol" / "itol_traffic_light.txt").is_file())
-            self.assertTrue((out_dir / "convergence.tsv").is_file())
-            rogue_lines = (out_dir / "diagnostics" / "rogue_taxa.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertTrue((out_dir / "visualization" / "annotated.nhx").is_file())
+            self.assertTrue((out_dir / "visualization" / "itol" / "itol_traffic_light.txt").is_file())
+            self.assertTrue((out_dir / "supplementary" / "convergence.tsv").is_file())
+            rogue_lines = (out_dir / "supplementary" / "rogue_taxa.tsv").read_text(encoding="utf-8").splitlines()
             self.assertGreaterEqual(len(rogue_lines), 2)
             self.assertEqual(rogue_lines[1].split("\t")[1], "T20", f"Expected T20 #1 rogue, got: {rogue_lines[1]}")
 
@@ -1361,16 +1385,25 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertIn("Still running [test] slow", err.getvalue())
             self.assertIn(str(log), err.getvalue())
 
-            # 3. `analyze` warns when consensus-like EBC labels are analyzed with default --support-kind sh
+            # 3. `analyze` auto-detects EBC on consensus trees by default, and warns if explicit --support-kind sh is forced
             t_cons = root / "superphylo.nwk"
             t_rep = root / "rep.nwk"
             t_cons.write_text("(((A,B)1,(C,D)1)1,E,F);\n", encoding="utf-8")
             t_rep.write_text("(((A,B)0.95,(C,D)0.92)0.98,E,F);\n", encoding="utf-8")
             with patch.object(ToolPaths, "discover", return_value=ToolPaths()):
+                # Default --support-kind auto cleanly resolves superphylo.nwk as ebc with zero warning
+                out_auto, err_auto = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_auto), redirect_stderr(err_auto):
+                    rc = cli_main(["analyze", str(t_cons), "-r", str(t_rep), "-o", str(root / "ana_auto")])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out_auto.getvalue())["support_kind"], "ebc")
+                self.assertNotIn("--support-kind ebc", err_auto.getvalue())
+
+                # Explicit --support-kind sh on consensus tree still warns the user
                 err_sh = io.StringIO()
                 with redirect_stdout(io.StringIO()), redirect_stderr(err_sh):
-                    rc = cli_main(["analyze", "--tree", str(t_cons), "--replicates", str(t_rep),
-                                   "-o", str(root / "ana_warn")])
+                    rc = cli_main(["analyze", "--tree", str(t_cons), "--support-kind", "sh",
+                                   "--replicates", str(t_rep), "-o", str(root / "ana_warn")])
                 self.assertEqual(rc, 0)
                 self.assertIn("--support-kind ebc", err_sh.getvalue())
 
@@ -1488,7 +1521,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 shard_res = run_pipeline(shard_cfg)
                 self.assertEqual(shard_res["mode"], "shard")
                 self.assertEqual(len(shard_res["tree_files"]), 1)
-            self.assertFalse((out / "summary.json").exists())
+            self.assertFalse((out / "supplementary" / "summary.json").exists())
             self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
             self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
 
@@ -1499,13 +1532,201 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
             self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
             self.assertFalse(list((out / "work/msa/trimmed").glob("*.afa")))
-            self.assertTrue((out / "nhx/superphylo.nhx").is_file())
-            self.assertTrue((out / "nhx/single_tree.nhx").is_file())
-            self.assertIn("consensus", merged["nhx"])
+            # Minimal default output: ONLY visualization/superphylo.nhx (no opt-in itol, dual-support, or single_tree)
+            self.assertEqual([p.name for p in (out / "visualization").iterdir()], ["superphylo.nhx"])
+            self.assertTrue((out / "visualization/superphylo.nhx").is_file())
+            self.assertFalse((out / "supplementary/single_tree.nwk").exists())
+            self.assertEqual(merged["nhx"], str(out / "visualization/superphylo.nhx"))
             # Subsequent resume after --compact-work still hits 100% cache!
             run_pipeline(merge_cfg)
             self.assertEqual(calls.read_text().splitlines().count("msa"), 3)
             self.assertEqual(calls.read_text().splitlines().count("tree"), 3)
+
+    def test_p0_yellow_tbe_dual_support_rooting_colorstrips_and_taxa_summaries(self) -> None:
+        tools = ToolPaths.discover()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Exact midpoint & MinVar rooting + tolerant outgroup rooting
+            asym = root / "asym.nwk"
+            # Clock-like asymmetric tree: root at dist 2 from (A,B) and 3 from C,D gives root-to-tip = 3 everywhere
+            asym.write_text("((A:1,B:1)0.95:2,C:3,D:3);\n", encoding="utf-8")
+            mid_out = root / "mid.nwk"
+            mv_out = root / "mv.nwk"
+            r_mid = root_tree_midpoint(asym, mid_out)
+            r_mv = root_tree_minvar(asym, mv_out)
+            self.assertEqual(r_mid["method"], "midpoint")
+            self.assertAlmostEqual(r_mid["diameter"], 6.0, places=5)
+            self.assertAlmostEqual(normalized_rf(asym, mid_out), 0.0)
+            self.assertEqual(r_mv["method"], "minvar")
+            self.assertAlmostEqual(r_mv["root_to_tip_variance"], 0.0, places=6)
+            self.assertAlmostEqual(r_mv["root_to_tip_mean"], 3.0, places=5)
+            self.assertAlmostEqual(normalized_rf(asym, mv_out), 0.0)
+
+            # Tolerant outgroup rooting handles non-monophyletic outgroup without crashing
+            og_tree = root / "og.nwk"
+            og_tree.write_text("((((A:0.1,B:0.1)0.9:0.1,F:0.1)0.9:0.1,X:0.1)0.8:0.3,(C:0.1,D:0.1)0.9:0.2,(E:0.2,G:0.2)0.9:0.2);\n",
+                               encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not monophyletic"):
+                root_tree(og_tree, root / "strict_og.nwk", method="outgroup", outgroup=["C", "D", "X"])
+            r_tol = root_tree(og_tree, root / "tol_og.nwk", method="outgroup-tolerant", outgroup=["C", "D", "X"])
+            self.assertTrue(r_tol["rooted"])
+            self.assertFalse(r_tol["monophyletic"])
+            self.assertAlmostEqual(r_tol["outgroup_f1"], 0.8, places=4)
+            self.assertEqual(r_tol["core_outgroup"], 2)
+            self.assertAlmostEqual(normalized_rf(og_tree, root / "tol_og.nwk"), 0.0)
+
+            # 2. P0-1 & P0-3 on toy_20seq: consensus yellow-split TBE, dual EBC/TBE tree,
+            #    iTOL taxonomy colorstrips & minor-clade taxa summary in report.md
+            if tools.supermre is not None and tools.superphylo_diag is not None:
+                toy_dir = REPO_ROOT / "examples/toy_20seq"
+                reps = sorted((toy_dir / "trees").glob("rep_*.nwk"))
+                cons = root / "toy_cons.nwk"
+                build_consensus(reps, cons, supermre_bin=tools.supermre)
+                ana_out = root / "cons_ana"
+                rc = cli_main([
+                    "analyze", "--tree", str(cons), "--support-kind", "ebc",
+                    "--replicates", *[str(p) for p in reps],
+                    "--tax", str(toy_dir / "taxonomy.tsv"),
+                    "--fasta", str(toy_dir / "seqs.fa"),
+                    "--itol", "--dual-support",
+                    "-o", str(ana_out), "-q",
+                ])
+                self.assertEqual(rc, 0)
+                s = json.loads((ana_out / "supplementary" / "summary.json").read_text(encoding="utf-8"))
+                # Yellow mid/deep splits on consensus now get Perturbation-TBE + rogue T20!
+                self.assertGreater(s["diagnostics"]["tiers"]["deep"]["tbe_evaluated"], 0)
+                rogue_txt = (ana_out / "supplementary" / "rogue_taxa.tsv").read_text(encoding="utf-8")
+                self.assertIn("T20", rogue_txt)
+                # Empty red_flags.tsv must NOT exist on EBC consensus analysis
+                self.assertFalse((ana_out / "supplementary" / "red_flags.tsv").exists())
+                # Dual EBC/TBE support tree exported under visualization/ with unchanged topology
+                dual_p = Path(s["dual_support_tree"])
+                self.assertEqual(dual_p.parent.name, "visualization")
+                self.assertTrue(dual_p.is_file())
+                self.assertAlmostEqual(normalized_rf(cons, dual_p), 0.0)
+                self.assertRegex(dual_p.read_text(encoding="utf-8"), r"\d\.\d\d/\d\.\d\d")
+                # iTOL taxonomy colorstrips exported per rank
+                self.assertIn("tax_phylum_colorstrip", s["itol"])
+                self.assertIn("tax_class_colorstrip", s["itol"])
+                cs_txt = Path(s["itol"]["tax_phylum_colorstrip"]).read_text(encoding="utf-8")
+                self.assertIn("DATASET_COLORSTRIP", cs_txt)
+                self.assertIn("Phylum_A", cs_txt)
+                # Report includes yellow-split TBE table, minor-clade taxa, and sequence QC cols
+                rep_md = (ana_out / "report.md").read_text(encoding="utf-8")
+                self.assertIn("Top Mid/Deep Yellow Splits with Perturbation-TBE", rep_md)
+                self.assertIn("Minor-Clade Taxa", rep_md)
+                self.assertIn("Phylum_C", rep_md)
+                self.assertIn("QC Flag", rep_md)
+
+                # Also check single-tree red-flag minor-clade taxa summary
+                sing_out = root / "sing_ana"
+                rc2 = cli_main([
+                    "analyze", "--tree", str(reps[0]), "--support-kind", "sh",
+                    "--replicates", *[str(p) for p in reps],
+                    "--tax", str(toy_dir / "taxonomy.tsv"),
+                    "-o", str(sing_out), "-q",
+                ])
+                self.assertEqual(rc2, 0)
+                sing_md = (sing_out / "report.md").read_text(encoding="utf-8")
+                self.assertIn("Minor-Clade Taxa", sing_md)
+                self.assertIn("Phylum_A", sing_md)
+
+    def test_p1_novel_placement_qc_seq_stats_and_analyze_shorthands(self) -> None:
+        tools = ToolPaths.discover()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. P1-1: Novel/unclassified sequence placement across all 4 placement types
+            tree = root / "mixed.nwk"
+            tree.write_text(
+                "(((((A1:0.1,A2:0.1)1.0:0.1,Q_NEST:0.1)0.95:0.1,(A3:0.1,A4:0.1)1.0:0.1)0.98:0.2,"
+                "((B1:0.1,(B2:0.1,B3:0.1)1.0:0.1)0.99:0.1,Q_SIS:0.1)0.92:0.2)0.91:0.2,"
+                "Q_AMB:0.1,((C1:0.1,C2:0.1)1.0:0.1,((N1:0.1,N2:0.1)0.95:0.1,N3:0.1)0.96:0.2)0.88:0.2);\n",
+                encoding="utf-8",
+            )
+            tax = root / "partial_tax.tsv"
+            tax.write_text(
+                "leaf_id\tphylum\n"
+                "A1\tPhylum_A\nA2\tPhylum_A\nA3\tPhylum_A\nA4\tPhylum_A\n"
+                "B1\tPhylum_B\nB2\tPhylum_B\nB3\tPhylum_B\n"
+                "C1\tPhylum_C\nC2\tPhylum_C\n"
+                "Q_AMB\tunclassified\n",
+                encoding="utf-8",
+            )
+            pl = evaluate_novel_placement_multi_rank(tree, tax, min_novel_size=3, out_dir=root / "pl")
+            self.assertIsNotNone(pl)
+            pinfo = pl["ranks"]["phylum"]
+            self.assertEqual(pinfo["n_known_leaves"], 9)
+            self.assertEqual(pinfo["n_query_leaves"], 6)
+            self.assertEqual(pinfo["counts"]["crown_nested"], 1)
+            self.assertEqual(pinfo["counts"]["sister_to_taxon"], 1)
+            self.assertEqual(pinfo["counts"]["novel_clade"], 3)
+            self.assertEqual(pinfo["counts"]["ambiguous_backbone"], 1)
+            self.assertEqual(pinfo["n_novel_clades"], 1)
+            self.assertEqual(pinfo["high_conf_novel_clades"], 1)
+            rows = {r["leaf_id"]: r for r in csv.DictReader((root / "pl/placement_phylum.tsv").open(), delimiter="\t")}
+            self.assertEqual((rows["Q_NEST"]["placement_type"], rows["Q_NEST"]["assigned_taxon"], rows["Q_NEST"]["confidence"]),
+                             ("crown_nested", "Phylum_A", "HIGH"))
+            self.assertEqual((rows["Q_SIS"]["placement_type"], rows["Q_SIS"]["assigned_taxon"], rows["Q_SIS"]["confidence"]),
+                             ("sister_to_taxon", "Phylum_B", "HIGH"))
+            self.assertEqual((rows["N1"]["placement_type"], rows["N1"]["confidence"]), ("novel_clade", "HIGH"))
+            self.assertTrue(rows["N1"]["novel_clade_id"].startswith("Novel_phylum_"))
+            self.assertEqual(rows["Q_AMB"]["placement_type"], "ambiguous_backbone")
+            self.assertTrue((root / "pl/novel_clades_phylum.tsv").is_file())
+
+            # 2. P1-2: QC seq_stats.tsv detects short fragments & high ambiguity
+            fa = root / "qc_frag.fa"
+            fa.write_text(
+                ">S1\n" + "MKTLLVAGIL" * 10 + "\n"
+                ">S2\n" + "MKTLLVAGIK" * 10 + "\n"
+                ">S3\n" + "MKTLLVAGIR" * 10 + "\n"
+                ">FRAG\n" + "MKTLLV" * 3 + "\n"
+                ">AMBIG\n" + "XXXXXXXXXX" + "MKTLLVAGIL" * 9 + "\n",
+                encoding="utf-8",
+            )
+            qc = run_input_qc(fa, root / "qc_out")
+            self.assertEqual(qc["n_short_fragments"], 1)
+            self.assertEqual(qc["n_high_ambig_seqs"], 1)
+            st = load_seq_stats_tsv(Path(qc["seq_stats_tsv"]))
+            self.assertTrue(st["FRAG"]["is_short_fragment"])
+            self.assertFalse(st["S1"]["is_short_fragment"])
+            self.assertGreaterEqual(st["AMBIG"]["ambig_frac"], 0.09)
+            st_direct = compute_fasta_seq_stats(fa)
+            self.assertTrue(st_direct["FRAG"]["is_short_fragment"])
+
+            # 3. Simplified `superphylo analyze <run_dir>` shorthand auto-loads superphylo.nwk, replicates & seq_stats
+            if tools.supermre is not None and tools.superphylo_diag is not None:
+                toy_dir = REPO_ROOT / "examples/toy_20seq"
+                reps = sorted((toy_dir / "trees").glob("rep_*.nwk"))
+                mock_run = root / "mock_run"
+                (mock_run / "work" / "trees").mkdir(parents=True)
+                for rp in reps:
+                    (mock_run / "work" / "trees" / rp.name).write_text(rp.read_text(encoding="utf-8"), encoding="utf-8")
+                build_consensus(reps, mock_run / "superphylo.nwk", supermre_bin=tools.supermre)
+                run_input_qc(toy_dir / "seqs.fa", mock_run / "work" / "qc")
+
+                ana_from_dir = root / "ana_from_dir"
+                self.assertEqual(cli_main([
+                    "analyze", str(mock_run),
+                    "--tax", str(toy_dir / "taxonomy.tsv"),
+                    "-o", str(ana_from_dir), "-q",
+                ]), 0)
+                s = json.loads((ana_from_dir / "supplementary" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(s["support_kind"], "ebc")
+                self.assertEqual(s["diagnostics"]["n_replicates"], 6)
+                self.assertIn("T20", (ana_from_dir / "supplementary" / "rogue_taxa.tsv").read_text(encoding="utf-8"))
+                self.assertIn("QC Flag", (ana_from_dir / "report.md").read_text(encoding="utf-8"))
+
+                # Positional tree + -r auto-detects SH on rep_0.nwk without --support-kind
+                ana_pos = root / "ana_pos"
+                self.assertEqual(cli_main([
+                    "analyze", str(reps[0]), "-r", *[str(p) for p in reps],
+                    "-o", str(ana_pos), "-q",
+                ]), 0)
+                sp = json.loads((ana_pos / "supplementary" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sp["support_kind"], "sh")
+                self.assertGreater(sp["diagnostics"]["tiers"]["deep"]["red_sh"], 0)
 
 
 if __name__ == "__main__":

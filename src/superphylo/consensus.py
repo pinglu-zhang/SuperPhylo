@@ -519,13 +519,11 @@ def restore_duplicate_leaves(
     return restored
 
 
-def root_tree_on_outgroup(tree_nwk: Path, outgroup: List[str], out_nwk: Path) -> Dict:
-    """Root an unrooted/arbitrarily rooted Newick tree on a monophyletic outgroup set."""
-    if not outgroup:
-        raise ValueError("Outgroup list must be non-empty")
-    root, children, labels, supports, lengths = parse_newick_full(tree_nwk)
-
-    # Collapse a binary root into an unrooted adjacency graph while preserving exact edge lengths & supports.
+def _build_unrooted_graph(
+    tree_nwk: Path,
+) -> Tuple[List[List[Tuple[int, Optional[str], Optional[float]]]], List[str], List[bool], bool, Dict[str, int]]:
+    """Collapse a Newick tree (including any degree-2 root) into an unrooted adjacency graph."""
+    _, children, labels, supports, lengths = parse_newick_full(tree_nwk)
     n_nodes = len(children)
     adj: List[List[Tuple[int, Optional[str], Optional[float]]]] = [[] for _ in range(n_nodes)]
     has_lengths = any(x is not None for x in lengths)
@@ -558,15 +556,99 @@ def root_tree_on_outgroup(tree_nwk: Path, outgroup: List[str], out_nwk: Path) ->
             active[u] = False
 
     leaf_to_node = {labels[u]: u for u in range(n_nodes) if active[u] and len(adj[u]) == 1}
+    return adj, labels, active, has_lengths, leaf_to_node
+
+
+def _write_rooted_on_edge(
+    tree_nwk: Path,
+    out_nwk: Path,
+    adj: List[List[Tuple[int, Optional[str], Optional[float]]]],
+    labels: List[str],
+    has_lengths: bool,
+    side_a: int,
+    side_b: int,
+    edge_sup: Optional[str],
+    len_a: Optional[float],
+    len_b: Optional[float],
+) -> None:
+    """Place a binary root on edge (side_a, side_b) and verify zero unrooted topology change."""
+    out_ch: List[List[int]] = []
+    out_lbl: List[str] = []
+    out_sup: List[Optional[str]] = []
+    out_len: List[Optional[str]] = []
+
+    def add_node(lbl: str, sup: Optional[str], bl: Optional[str]) -> int:
+        idx = len(out_ch)
+        out_ch.append([])
+        out_lbl.append(lbl)
+        out_sup.append(sup)
+        out_len.append(bl)
+        return idx
+
+    new_root = add_node("", None, None)
+
+    def fmt_len(val: Optional[float]) -> Optional[str]:
+        if val is not None:
+            return f"{max(0.0, val):.9g}"
+        return "0" if has_lengths else None
+
+    def build_branch(start_u: int, blocked: int, sup_val: Optional[str], bl_val: Optional[str]) -> int:
+        is_leaf = len(adj[start_u]) == 1
+        root_child = add_node(labels[start_u] if is_leaf else "", None if is_leaf else sup_val, bl_val)
+        work_st: List[Tuple[int, int, int]] = [(start_u, blocked, root_child)]
+        while work_st:
+            u, prev, dst_u = work_st.pop()
+            for v, sv, lv in adj[u]:
+                if v == prev:
+                    continue
+                v_leaf = len(adj[v]) == 1
+                bl_s = f"{lv:.9g}" if lv is not None else None
+                dst_v = add_node(labels[v] if v_leaf else "", None if v_leaf else sv, bl_s)
+                out_ch[dst_u].append(dst_v)
+                if not v_leaf:
+                    work_st.append((v, u, dst_v))
+        return root_child
+
+    a_internal = len(adj[side_a]) > 1
+    sup_a = edge_sup if a_internal else None
+    sup_b = edge_sup if not a_internal else None
+    ch_a = build_branch(side_a, side_b, sup_a, fmt_len(len_a))
+    ch_b = build_branch(side_b, side_a, sup_b, fmt_len(len_b))
+    out_ch[new_root] = [ch_a, ch_b]
+
+    tmp_out = out_nwk.with_suffix(out_nwk.suffix + ".root.tmp")
+    _write_newick_iterative(tmp_out, new_root, out_ch, out_lbl, out_sup, out_len)
+    if normalized_rf(tree_nwk, tmp_out) != 0.0:
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError(f"Rooting altered unrooted topology for {tree_nwk}")
+    tmp_out.replace(out_nwk)
+
+
+def root_tree_on_outgroup(
+    tree_nwk: Path,
+    outgroup: List[str],
+    out_nwk: Path,
+    *,
+    tolerant: bool = False,
+) -> Dict:
+    """Root an unrooted/arbitrarily rooted Newick tree on an outgroup set.
+
+    With `tolerant=False` (default), requires strict outgroup monophyly.
+    With `tolerant=True`, falls back to the unrooted edge maximizing outgroup Clade F1
+    when strict monophyly does not hold.
+    """
+    if not outgroup:
+        raise ValueError("Outgroup list must be non-empty")
+    adj, labels, active, has_lengths, leaf_to_node = _build_unrooted_graph(tree_nwk)
+    n_nodes = len(adj)
+    n_leaves = len(leaf_to_node)
     missing = [g for g in outgroup if g not in leaf_to_node]
     if missing:
         raise ValueError(f"Outgroup leaf IDs not found in {tree_nwk.name}: {', '.join(missing[:10])}")
     out_set = {leaf_to_node[g] for g in outgroup}
-    if len(out_set) >= len(leaf_to_node):
+    if len(out_set) >= n_leaves:
         raise ValueError("--outgroup cannot include every leaf in the tree")
 
-    # Anchor DFS at any ingroup leaf so every subtree containing all of out_set and nothing else
-    # corresponds to the unique separating edge (parent[x], x).
     anchor = next(u for u in leaf_to_node.values() if u not in out_set)
     parent = [-1] * n_nodes
     p_sup: List[Optional[str]] = [None] * n_nodes
@@ -588,72 +670,267 @@ def root_tree_on_outgroup(tree_nwk: Path, outgroup: List[str], out_nwk: Path) ->
     sub_tot = [0] * n_nodes
     sub_out = [0] * n_nodes
     sep_child = -1
+    k_out = len(out_set)
+    best_f1 = -1.0
+    best_edge: Tuple[int, bool, int, int] = (-1, True, 0, 0)  # (u, out_is_sub, tp, side_sz)
+
     for u in reversed(order):
         if len(adj[u]) == 1:
             sub_tot[u] = 1
             sub_out[u] = 1 if u in out_set else 0
         if u != anchor:
-            if sub_out[u] == len(out_set) and sub_tot[u] == len(out_set):
+            if sub_out[u] == k_out and sub_tot[u] == k_out:
                 sep_child = u
                 break
+            if tolerant:
+                # Side A: subtree u
+                tp_a, sz_a = sub_out[u], sub_tot[u]
+                f1_a = (2.0 * tp_a) / (sz_a + k_out)
+                if (f1_a > best_f1 + 1e-12) or (abs(f1_a - best_f1) <= 1e-12 and tp_a > best_edge[2]):
+                    best_f1 = f1_a
+                    best_edge = (u, True, tp_a, sz_a)
+                # Side B: complement
+                tp_b, sz_b = k_out - sub_out[u], n_leaves - sub_tot[u]
+                f1_b = (2.0 * tp_b) / (sz_b + k_out)
+                if (f1_b > best_f1 + 1e-12) or (abs(f1_b - best_f1) <= 1e-12 and tp_b > best_edge[2]):
+                    best_f1 = f1_b
+                    best_edge = (u, False, tp_b, sz_b)
             p = parent[u]
             sub_tot[p] += sub_tot[u]
             sub_out[p] += sub_out[u]
 
-    if sep_child < 0:
+    if sep_child >= 0:
+        sep_parent = parent[sep_child]
+        sep_len = p_len[sep_child]
+        half = 0.5 * sep_len if sep_len is not None else None
+        _write_rooted_on_edge(tree_nwk, out_nwk, adj, labels, has_lengths,
+                              sep_child, sep_parent, p_sup[sep_child], half, half)
+        return {
+            "method": "outgroup",
+            "outgroup": list(outgroup),
+            "outgroup_size": k_out,
+            "monophyletic": True,
+            "outgroup_f1": 1.0,
+            "rooted": True,
+        }
+
+    if not tolerant or best_edge[0] < 0:
         raise ValueError(
             f"Outgroup taxa ({', '.join(outgroup[:5])}) are not monophyletic in {tree_nwk.name}"
         )
 
-    sep_parent = parent[sep_child]
-    sep_len = p_len[sep_child]
-    sep_sup = p_sup[sep_child]
-    half_len = (f"{0.5 * sep_len:.9g}" if sep_len is not None else ("0" if has_lengths else None))
+    u_best, out_is_sub, tp_best, sz_best = best_edge
+    p_best = parent[u_best]
+    side_out, side_in = (u_best, p_best) if out_is_sub else (p_best, u_best)
+    sep_len = p_len[u_best]
+    half = 0.5 * sep_len if sep_len is not None else None
+    _write_rooted_on_edge(tree_nwk, out_nwk, adj, labels, has_lengths,
+                          side_out, side_in, p_sup[u_best], half, half)
+    return {
+        "method": "outgroup-tolerant",
+        "outgroup": list(outgroup),
+        "outgroup_size": k_out,
+        "monophyletic": False,
+        "outgroup_f1": round(best_f1, 6),
+        "core_outgroup": tp_best,
+        "split_off_outgroup": k_out - tp_best,
+        "interleaved_ingroup": sz_best - tp_best,
+        "rooted": True,
+    }
 
-    # Build a clean rooted tree with new binary root separating sep_child (outgroup) & sep_parent (ingroup).
-    out_ch: List[List[int]] = []
-    out_lbl: List[str] = []
-    out_sup: List[Optional[str]] = []
-    out_len: List[Optional[str]] = []
 
-    def add_node(lbl: str, sup: Optional[str], bl: Optional[str]) -> int:
-        idx = len(out_ch)
-        out_ch.append([])
-        out_lbl.append(lbl)
-        out_sup.append(sup)
-        out_len.append(bl)
-        return idx
+def root_tree_midpoint(tree_nwk: Path, out_nwk: Path) -> Dict:
+    """Exact O(V) midpoint rooting using two-pass tree diameter."""
+    adj, labels, active, has_lengths, leaf_to_node = _build_unrooted_graph(tree_nwk)
+    if not has_lengths:
+        raise ValueError(f"Midpoint rooting requires positive branch lengths in {tree_nwk.name}")
+    n_nodes = len(adj)
 
-    new_root = add_node("", None, None)
-
-    def build_branch(start_u: int, blocked: int, edge_sup: Optional[str], edge_len: Optional[str]) -> int:
-        is_leaf = len(adj[start_u]) == 1
-        root_child = add_node(labels[start_u] if is_leaf else "", None if is_leaf else edge_sup, edge_len)
-        work_st: List[Tuple[int, int, int]] = [(start_u, blocked, root_child)]
-        while work_st:
-            u, prev, dst_u = work_st.pop()
+    def farthest_from(start: int) -> Tuple[int, float, List[int], List[float], List[Optional[str]], List[float]]:
+        parent = [-1] * n_nodes
+        dist = [0.0] * n_nodes
+        e_sup: List[Optional[str]] = [None] * n_nodes
+        e_len = [0.0] * n_nodes
+        parent[start] = start
+        stack = [start]
+        far_node = start
+        far_dist = -1.0
+        while stack:
+            u = stack.pop()
+            if len(adj[u]) == 1 and dist[u] > far_dist:
+                far_dist = dist[u]
+                far_node = u
             for v, sv, lv in adj[u]:
-                if v == prev:
+                if parent[v] != -1:
                     continue
-                v_leaf = len(adj[v]) == 1
-                bl_s = f"{lv:.9g}" if lv is not None else None
-                dst_v = add_node(labels[v] if v_leaf else "", None if v_leaf else sv, bl_s)
-                out_ch[dst_u].append(dst_v)
-                if not v_leaf:
-                    work_st.append((v, u, dst_v))
-        return root_child
+                w = lv if lv is not None else 0.0
+                parent[v] = u
+                dist[v] = dist[u] + w
+                e_sup[v] = sv
+                e_len[v] = w
+                stack.append(v)
+        return far_node, far_dist, parent, dist, e_sup, e_len
 
-    out_side = build_branch(sep_child, sep_parent, sep_sup if len(out_set) > 1 else None, half_len)
-    in_side = build_branch(sep_parent, sep_child, sep_sup if len(out_set) == 1 else None, half_len)
-    out_ch[new_root] = [out_side, in_side]
+    seed_leaf = next(iter(leaf_to_node.values()))
+    end_a, _, _, _, _, _ = farthest_from(seed_leaf)
+    end_b, diam, parent, dist, e_sup, e_len = farthest_from(end_a)
+    if diam <= 0.0:
+        raise ValueError(f"Midpoint rooting requires positive branch lengths in {tree_nwk.name}")
 
-    tmp_out = out_nwk.with_suffix(out_nwk.suffix + ".root.tmp")
-    _write_newick_iterative(tmp_out, new_root, out_ch, out_lbl, out_sup, out_len)
-    if normalized_rf(tree_nwk, tmp_out) != 0.0:
-        tmp_out.unlink(missing_ok=True)
-        raise RuntimeError(f"Outgroup rooting altered unrooted topology for {tree_nwk}")
-    tmp_out.replace(out_nwk)
-    return {"outgroup": list(outgroup), "outgroup_size": len(out_set), "rooted": True}
+    half = 0.5 * diam
+    cur = end_b
+    while parent[cur] != cur and dist[parent[cur]] > half:
+        cur = parent[cur]
+    prev = parent[cur]
+    w = e_len[cur]
+    len_prev = max(0.0, half - dist[prev])
+    len_cur = max(0.0, w - len_prev)
+    _write_rooted_on_edge(tree_nwk, out_nwk, adj, labels, True,
+                          prev, cur, e_sup[cur], len_prev, len_cur)
+    return {
+        "method": "midpoint",
+        "diameter": round(diam, 9),
+        "diameter_leaves": [labels[end_a], labels[end_b]],
+        "rooted": True,
+    }
+
+
+def root_tree_minvar(tree_nwk: Path, out_nwk: Path) -> Dict:
+    """Exact O(V) Minimum Variance (MV / MinVar) rooting minimizing root-to-tip distance variance."""
+    adj, labels, active, has_lengths, leaf_to_node = _build_unrooted_graph(tree_nwk)
+    if not has_lengths:
+        raise ValueError(f"MinVar rooting requires positive branch lengths in {tree_nwk.name}")
+    n_nodes = len(adj)
+    n_leaves = len(leaf_to_node)
+    if n_leaves < 3:
+        raise ValueError("MinVar rooting requires at least 3 leaves")
+
+    anchor = next(iter(leaf_to_node.values()))
+    parent = [-1] * n_nodes
+    p_len = [0.0] * n_nodes
+    p_sup: List[Optional[str]] = [None] * n_nodes
+    order: List[int] = []
+    stack = [anchor]
+    parent[anchor] = anchor
+    total_len = 0.0
+    while stack:
+        u = stack.pop()
+        order.append(u)
+        for v, sv, lv in adj[u]:
+            if parent[v] != -1:
+                continue
+            w = lv if lv is not None else 0.0
+            parent[v] = u
+            p_len[v] = w
+            p_sup[v] = sv
+            total_len += w
+            stack.append(v)
+    if total_len <= 0.0:
+        raise ValueError(f"MinVar rooting requires positive branch lengths in {tree_nwk.name}")
+
+    # Bottom-up: subtree leaf count, sum of distances S_sub, sum of squared distances Q_sub
+    n_sub = [0] * n_nodes
+    s_sub = [0.0] * n_nodes
+    q_sub = [0.0] * n_nodes
+    for u in reversed(order):
+        if len(adj[u]) == 1 and u != anchor:
+            n_sub[u] = 1
+        elif len(adj[u]) == 1 and u == anchor:
+            n_sub[u] = 1
+        if u != anchor:
+            p = parent[u]
+            w = p_len[u]
+            nu = n_sub[u]
+            su = s_sub[u]
+            qu = q_sub[u]
+            n_sub[p] += nu
+            s_sub[p] += su + nu * w
+            q_sub[p] += qu + 2.0 * w * su + nu * w * w
+
+    # Top-down: total sum T[u] and total sum of squares W[u] from u to all N leaves;
+    # evaluate exact closed-form minimum variance on every edge (p, u).
+    t_all = [0.0] * n_nodes
+    w_all = [0.0] * n_nodes
+    t_all[anchor] = s_sub[anchor]
+    w_all[anchor] = q_sub[anchor]
+
+    best_var = math.inf
+    best_mu = 0.0
+    best_edge: Tuple[int, int, Optional[str], float, float] = (-1, -1, None, 0.0, 0.0)
+    inv_n = 1.0 / n_leaves
+
+    for u in order:
+        if u == anchor:
+            continue
+        p = parent[u]
+        L = p_len[u]
+        na = n_sub[u]
+        sa = s_sub[u]
+        qa = q_sub[u]
+        nb = n_leaves - na
+        sb = t_all[p] - (sa + na * L)
+        qb = w_all[p] - (qa + 2.0 * L * sa + na * L * L)
+
+        t_all[u] = sa + sb + nb * L
+        w_all[u] = qa + qb + 2.0 * L * sb + nb * L * L
+
+        alpha = (na - nb) * inv_n
+        denom = 1.0 - alpha * alpha
+        mu0 = (sa + sb + nb * L) * inv_n
+        if L <= 0.0 or denom <= 1e-15:
+            x = 0.0
+        else:
+            x = (alpha * mu0 - (sa - sb - nb * L) * inv_n) / denom
+            if x < 0.0:
+                x = 0.0
+            elif x > L:
+                x = L
+        y = L - x
+        mu = mu0 + alpha * x
+        e_d2 = (qa + 2.0 * sa * x + na * x * x + qb + 2.0 * sb * y + nb * y * y) * inv_n
+        var = max(0.0, e_d2 - mu * mu)
+        if var < best_var - 1e-15:
+            best_var = var
+            best_mu = mu
+            best_edge = (u, p, p_sup[u], x, y)
+
+    u_b, p_b, sup_b, len_u, len_p = best_edge
+    _write_rooted_on_edge(tree_nwk, out_nwk, adj, labels, True,
+                          u_b, p_b, sup_b, len_u, len_p)
+    return {
+        "method": "minvar",
+        "root_to_tip_variance": round(best_var, 9),
+        "root_to_tip_mean": round(best_mu, 9),
+        "rooted": True,
+    }
+
+
+def root_tree(
+    tree_nwk: Path,
+    out_nwk: Path,
+    *,
+    method: str = "none",
+    outgroup: Optional[List[str]] = None,
+) -> Optional[Dict]:
+    """Dispatch tree rooting by method ('none', 'midpoint', 'minvar', 'outgroup', 'outgroup-tolerant')."""
+    eff = method
+    if eff == "none" and outgroup:
+        eff = "outgroup"
+    if eff == "none":
+        return None
+    if eff == "midpoint":
+        return root_tree_midpoint(tree_nwk, out_nwk)
+    if eff == "minvar":
+        return root_tree_minvar(tree_nwk, out_nwk)
+    if eff == "outgroup":
+        if not outgroup:
+            raise ValueError("--root outgroup requires --outgroup LEAF1,LEAF2,...")
+        return root_tree_on_outgroup(tree_nwk, outgroup, out_nwk, tolerant=False)
+    if eff == "outgroup-tolerant":
+        if not outgroup:
+            raise ValueError("--root outgroup-tolerant requires --outgroup LEAF1,LEAF2,...")
+        return root_tree_on_outgroup(tree_nwk, outgroup, out_nwk, tolerant=True)
+    raise ValueError(f"Unknown rooting method {method!r}. Use none, midpoint, minvar, outgroup or outgroup-tolerant.")
 
 
 def restore_leaf_ids(tree_nwk: Path, id_map_tsv: Path, out_nwk: Path) -> int:
