@@ -106,7 +106,11 @@ jobs:
 
       - name: Verify single-threaded Apple Clang fallback (OPENMP=0)
         run: |
-          make -j"$(sysctl -n hw.ncpu)" OPENMP=0 ARCH_FLAGS="-Werror"
+          if ! make -j"$(sysctl -n hw.ncpu)" OPENMP=0 ARCH_FLAGS="-Werror" >build_noomp.log 2>&1; then
+            tail -n 15 build_noomp.log | while IFS= read -r line; do echo "::error::$line"; done
+            cat build_noomp.log
+            exit 1
+          fi
           ./bin/supermre --version
           ./bin/superphylo-diag --version
           make clean
