@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -217,6 +218,9 @@ class ToolPaths:
     def discover(cls) -> "ToolPaths":
         errors = {}
 
+        bin_dir = REPO_ROOT / "bin"
+        exe_dir = Path(sys.executable).resolve().parent if sys.executable else None
+
         def find_one(env_var: str, candidates: List[str], local_paths: List[Path]) -> Optional[Path]:
             env_val = os.environ.get(env_var)
             if env_val is not None:
@@ -231,13 +235,17 @@ class ToolPaths:
             for p in local_paths:
                 if p.is_file() and os.access(p, os.X_OK):
                     return p.resolve()
+            if exe_dir is not None:
+                for name in candidates:
+                    sib = exe_dir / name
+                    if sib.is_file() and os.access(sib, os.X_OK):
+                        return sib.resolve()
             for name in candidates:
                 hit = shutil.which(name)
                 if hit:
                     return Path(hit)
             return None
 
-        bin_dir = REPO_ROOT / "bin"
         return cls(
             supermuscle=find_one(
                 "SUPERPHYLO_SUPERMUSCLE",
