@@ -1,0 +1,286 @@
+name: conda_osx_arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload built osx-arm64 .conda packages to Anaconda.org (requires ANACONDA_API_TOKEN secret)"
+        type: boolean
+        default: false
+      anaconda_channel:
+        description: "Target Anaconda.org channel/user"
+        type: string
+        default: "malab"
+      version:
+        description: "Package version"
+        type: string
+        default: "1.0.0"
+      supermuscle_ref:
+        description: "Git ref for pinglu-zhang/SuperMUSCLE"
+        type: string
+        default: "main"
+      superfasttree_ref:
+        description: "Git ref for pinglu-zhang/SuperFastTree"
+        type: string
+        default: "master"
+
+permissions:
+  contents: read
+
+jobs:
+  build-osx-arm64:
+    name: Build & verify osx-arm64 Conda packages (Apple Silicon)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout SuperPhylo
+        uses: actions/checkout@v4
+        with:
+          path: src/SuperPhylo
+
+      - name: Checkout SuperMUSCLE
+        uses: actions/checkout@v4
+        with:
+          repository: pinglu-zhang/SuperMUSCLE
+          ref: ${{ inputs.supermuscle_ref }}
+          path: src/muscle
+
+      - name: Checkout SuperFastTree
+        uses: actions/checkout@v4
+        with:
+          repository: pinglu-zhang/SuperFastTree
+          ref: ${{ inputs.superfasttree_ref }}
+          path: src/superFastTree
+
+      - name: Setup micromamba with rattler-build and anaconda-client
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: buildtools
+          create-args: >-
+            -c conda-forge
+            rattler-build
+            anaconda-client
+
+      - name: Generate osx-arm64 Conda recipes
+        shell: bash -el {0}
+        env:
+          PKG_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p recipes/supermuscle recipes/superfasttree recipes/superphylo-core conda-out
+
+          cat > recipes/supermuscle/recipe.yaml <<EOF
+          package:
+            name: supermuscle
+            version: "${PKG_VERSION}"
+
+          source:
+            path: ${GITHUB_WORKSPACE}/src/muscle
+
+          build:
+            number: 0
+            string: cpu_0
+            script:
+              - |
+                set -euxo pipefail
+                cd gpu
+                make -j"\$(sysctl -n hw.ncpu)" \
+                  CPU_ONLY=1 \
+                  PORTABLE=1 \
+                  CXX="\$CXX" \
+                  OMP_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
+                  OMP_LDFLAGS="-L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib" \
+                  BUILD="\$SRC_DIR/obj/supermuscle" \
+                  TARGET="\$SRC_DIR/bin/supermuscle"
+                make CPU_ONLY=1 PORTABLE=1 install PREFIX="\$PREFIX" \
+                  BUILD="\$SRC_DIR/obj/supermuscle" \
+                  TARGET="\$SRC_DIR/bin/supermuscle"
+                otool -L "\$PREFIX/bin/supermuscle"
+                if otool -L "\$PREFIX/bin/supermuscle" | grep -qE '/opt/homebrew|/usr/local'; then
+                  echo "ERROR: non-portable Homebrew linkage in supermuscle" >&2
+                  exit 1
+                fi
+
+          requirements:
+            build:
+              - clangxx_osx-arm64
+              - make
+            host:
+              - llvm-openmp
+            run:
+              - llvm-openmp
+
+          tests:
+            - script:
+                - supermuscle -version
+                - supermuscle -h
+
+          about:
+            homepage: https://github.com/pinglu-zhang/SuperMUSCLE
+            license: GPL-3.0-only
+            summary: Multiple sequence alignment and perturbation ensembles (Apple Silicon ARM64 CPU build)
+          EOF
+
+          cat > recipes/superfasttree/recipe.yaml <<EOF
+          package:
+            name: superfasttree
+            version: "${PKG_VERSION}"
+
+          source:
+            path: ${GITHUB_WORKSPACE}/src/superFastTree
+
+          build:
+            number: 0
+            string: cpu_0
+            script:
+              - |
+                set -euxo pipefail
+                # Ensure Conda llvm-openmp is used rather than any runner Homebrew libomp.
+                python3 -c "from pathlib import Path; p=Path('CMakeLists.txt'); t=p.read_text(); o='if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")'; n='if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES \"Clang\" AND NOT OpenMP_CXX_FLAGS)'; p.write_text(t.replace(o, n, 1) if o in t and n not in t else t)"
+                cmake -S . -B build \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_C_COMPILER="\$CC" \
+                  -DCMAKE_CXX_COMPILER="\$CXX" \
+                  -DCMAKE_INSTALL_PREFIX="\$PREFIX" \
+                  -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
+                  -DOpenMP_CXX_LIB_NAMES="omp" \
+                  -DOpenMP_omp_LIBRARY="\$PREFIX/lib/libomp.dylib" \
+                  -DCMAKE_INSTALL_RPATH="@loader_path/../lib" \
+                  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                  -DPORTABLE=ON \
+                  -DUSE_CUDA=OFF \
+                  -DBUILD_TESTING=OFF
+                cmake --build build -j"\$(sysctl -n hw.ncpu)"
+                cmake --install build
+                otool -L "\$PREFIX/bin/superfasttree"
+                if otool -L "\$PREFIX/bin/superfasttree" | grep -qE '/opt/homebrew|/usr/local'; then
+                  echo "ERROR: non-portable Homebrew linkage in superfasttree" >&2
+                  exit 1
+                fi
+
+          requirements:
+            build:
+              - clang_osx-arm64
+              - clangxx_osx-arm64
+              - cmake >=3.20,<4
+              - make
+            host:
+              - llvm-openmp
+            run:
+              - llvm-openmp
+
+          tests:
+            - script:
+                - superfasttree --version
+                - superfasttree --help
+
+          about:
+            homepage: https://github.com/pinglu-zhang/SuperFastTree
+            license: GPL-3.0-only
+            summary: Approximately maximum-likelihood phylogenetic tree inference with Gamma4 refinement (Apple Silicon ARM64 CPU build)
+          EOF
+
+          cat > recipes/superphylo-core/recipe.yaml <<EOF
+          package:
+            name: superphylo-core
+            version: "${PKG_VERSION}"
+
+          source:
+            path: ${GITHUB_WORKSPACE}/src/SuperPhylo
+
+          build:
+            number: 1
+            string: osx_1
+            script:
+              - |
+                set -euxo pipefail
+                make -j"\$(sysctl -n hw.ncpu)" \
+                  PORTABLE=1 \
+                  CXX="\$CXX" \
+                  CXXFLAGS="\${CXXFLAGS:-} -O3 -std=c++17 -Xpreprocessor -fopenmp -I\$PREFIX/include -Wall -Wextra" \
+                  LDFLAGS="\${LDFLAGS:-} -L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib"
+                make install PREFIX="\$PREFIX"
+                for bin in "\$PREFIX/bin/supermre" "\$PREFIX/bin/superphylo-diag"; do
+                  otool -L "\$bin"
+                  if otool -L "\$bin" | grep -qE '/opt/homebrew|/usr/local'; then
+                    echo "ERROR: non-portable Homebrew linkage in \$bin" >&2
+                    exit 1
+                  fi
+                done
+
+          requirements:
+            build:
+              - clangxx_osx-arm64
+              - make
+            host:
+              - llvm-openmp
+            run:
+              - llvm-openmp
+
+          tests:
+            - script:
+                - supermre --version
+                - superphylo-diag --version
+
+          about:
+            homepage: https://github.com/pinglu-zhang/SuperPhylo
+            license: GPL-3.0-or-later
+            summary: Native C++17 consensus (supermre) and diagnostic (superphylo-diag) engines for SuperPhylo (Apple Silicon ARM64)
+          EOF
+
+      - name: Build osx-arm64 Conda packages
+        shell: bash -el {0}
+        run: |
+          set -euo pipefail
+          for pkg in supermuscle superfasttree superphylo-core; do
+            echo "=== Building $pkg (osx-arm64) ==="
+            rattler-build build \
+              --recipe "recipes/${pkg}/recipe.yaml" \
+              --output-dir conda-out \
+              --channel conda-forge
+          done
+          ls -lh conda-out/osx-arm64/
+
+      - name: End-to-end Conda install & smoke test on Apple Silicon
+        shell: bash -el {0}
+        env:
+          ANACONDA_CHANNEL: ${{ inputs.anaconda_channel }}
+        run: |
+          set -euo pipefail
+          micromamba create -y -n smoke \
+            -c "file://${GITHUB_WORKSPACE}/conda-out" \
+            -c "${ANACONDA_CHANNEL}" \
+            -c conda-forge \
+            superphylo
+          micromamba run -n smoke superphylo --version
+          micromamba run -n smoke superphylo check --strict --json
+          micromamba run -n smoke superphylo run \
+            -i src/SuperPhylo/examples/toy_20seq/seqs.fa \
+            -o "${RUNNER_TEMP}/osx_conda_smoke" \
+            -k 3 -t 2 --device cpu
+          test -s "${RUNNER_TEMP}/osx_conda_smoke/superphylo.nwk"
+          test -s "${RUNNER_TEMP}/osx_conda_smoke/report.md"
+
+      - name: Upload osx-arm64 .conda packages as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: superphylo-conda-osx-arm64-${{ inputs.version }}
+          path: conda-out/osx-arm64/*.conda
+
+      - name: Publish to Anaconda.org (opt-in via secret)
+        if: ${{ inputs.upload }}
+        shell: bash -el {0}
+        env:
+          ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+          ANACONDA_CHANNEL: ${{ inputs.anaconda_channel }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "${ANACONDA_API_TOKEN:-}" ]; then
+            echo "::error::ANACONDA_API_TOKEN secret is not set. Add a scoped Anaconda.org API token in Repository Settings -> Secrets -> Actions, or download the artifact and upload locally."
+            exit 1
+          fi
+          anaconda --site anaconda -t "${ANACONDA_API_TOKEN}" upload \
+            --user "${ANACONDA_CHANNEL}" \
+            --skip-existing \
+            conda-out/osx-arm64/*.conda

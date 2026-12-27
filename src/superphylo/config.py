@@ -18,6 +18,10 @@ from .runner import engine_record
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
 PRESETS = {
     "fast": {"replicates": 9, "refit_branch_lengths": False},
     "balanced": {"replicates": 25, "refit_branch_lengths": False},
@@ -219,7 +223,15 @@ class ToolPaths:
         errors = {}
 
         bin_dir = REPO_ROOT / "bin"
+        is_win = _is_windows()
         exe_dir = Path(sys.executable).resolve().parent if sys.executable else None
+        exe_dirs: List[Path] = []
+        if exe_dir is not None:
+            exe_dirs.append(exe_dir)
+            if is_win:
+                for extra in (exe_dir / "Library" / "bin", exe_dir / "Scripts", exe_dir.parent / "Library" / "bin"):
+                    if extra not in exe_dirs:
+                        exe_dirs.append(extra)
 
         def find_one(env_var: str, candidates: List[str], local_paths: List[Path]) -> Optional[Path]:
             env_val = os.environ.get(env_var)
@@ -235,20 +247,21 @@ class ToolPaths:
             for p in local_paths:
                 if p.is_file() and os.access(p, os.X_OK):
                     return p.resolve()
-            if exe_dir is not None:
-                exts = ("", ".exe") if os.name == "nt" else ("",)
-                for name in candidates:
-                    for ext in exts:
-                        sib = exe_dir / (name + ext)
-                        if sib.is_file() and os.access(sib, os.X_OK):
-                            return sib.resolve()
+            if exe_dirs:
+                exts = ("", ".exe") if is_win else ("",)
+                for search_dir in exe_dirs:
+                    for name in candidates:
+                        for ext in exts:
+                            sib = search_dir / (name + ext)
+                            if sib.is_file() and os.access(sib, os.X_OK):
+                                return sib.resolve()
             for name in candidates:
                 hit = shutil.which(name)
                 if hit:
                     return Path(hit)
             return None
 
-        exe_suffixes = ("", ".exe") if os.name == "nt" else ("",)
+        exe_suffixes = ("", ".exe") if is_win else ("",)
         return cls(
             supermuscle=find_one(
                 "SUPERPHYLO_SUPERMUSCLE",

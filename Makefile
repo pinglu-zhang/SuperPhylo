@@ -43,7 +43,7 @@ else
 endif
 
 ifdef IS_WINDOWS
-  WIN_STATIC_LDFLAGS ?= -static-libgcc -static-libstdc++ -Wl,-Bstatic -lgomp -lpthread -Wl,-Bdynamic
+  WIN_STATIC_LDFLAGS ?= -static
 else
   WIN_STATIC_LDFLAGS ?=
 endif

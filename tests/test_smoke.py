@@ -1859,6 +1859,27 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 self.assertEqual(cli_main(["analyze", str(tree), "-o", str(ana_dir), "-q", "--json"]), 0)
             self.assertEqual(json.loads(tty_ana_json.getvalue())["output_tree"], str(tree))
 
+            # 6. Windows Conda Library/bin sibling discovery works without PATH activation
+            conda_prefix = root / "conda_win"
+            lib_bin = conda_prefix / "Library" / "bin"
+            lib_bin.mkdir(parents=True)
+            fake_py = conda_prefix / "python.exe"
+            fake_py.write_bytes(b"")
+            for exe_name in ("supermuscle.exe", "superfasttree.exe", "supermre.exe", "superphylo-diag.exe"):
+                exe = lib_bin / exe_name
+                exe.write_bytes(b"")
+                exe.chmod(0o755)
+            with patch("superphylo.config.REPO_ROOT", root / "isolated_repo"), \
+                 patch("superphylo.config._is_windows", return_value=True), \
+                 patch("superphylo.config.sys.executable", str(fake_py)), \
+                 patch("superphylo.config.shutil.which", return_value=None), \
+                 patch.dict(os.environ, {}, clear=True):
+                win_tools = ToolPaths.discover()
+            self.assertEqual(win_tools.supermuscle, (lib_bin / "supermuscle.exe").resolve())
+            self.assertEqual(win_tools.superfasttree, (lib_bin / "superfasttree.exe").resolve())
+            self.assertEqual(win_tools.supermre, (lib_bin / "supermre.exe").resolve())
+            self.assertEqual(win_tools.superphylo_diag, (lib_bin / "superphylo-diag.exe").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

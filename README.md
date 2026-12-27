@@ -31,7 +31,7 @@ The Python 3.9+ CLI uses only the standard library. The native C++17+OpenMP comm
 
 ### 1. Install via Conda or Docker (Recommended — All-in-One)
 
-Installing via Conda or Docker bundles the entire toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Linux x86_64 packages target `glibc >= 2.17` (CentOS 7+ / Ubuntu 16.04+ / HPC clusters) and `x86-64-v3`, with CUDA 12 support covering NVIDIA Volta (`sm_70`) through Blackwell (`sm_120`).
+Installing via Conda or Docker bundles the entire toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Conda packages are available for **Linux x86_64** (`glibc >= 2.17`, `x86-64-v3`, CPU + CUDA 12 covering Volta `sm_70` through Blackwell `sm_120`) and **Windows x86_64** (native standalone CPU).
 
 ```bash
 # Conda (Python >= 3.9; auto-selects CUDA 12 on GPU hosts, or pure CPU on CPU-only hosts)

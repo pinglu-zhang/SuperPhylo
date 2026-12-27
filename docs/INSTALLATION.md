@@ -6,7 +6,7 @@ SuperPhylo 1.0.0 can be installed as an all-in-one bundle via **Conda** or **Doc
 
 ## 1. All-in-One Installation via Conda or Docker (Recommended)
 
-Both Conda and Docker bundle the complete toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Linux x86_64 packages target `glibc >= 2.17` (CentOS 7+ / Ubuntu 16.04+ / modern HPC clusters) and `x86-64-v3`, with CUDA 12 builds covering NVIDIA Volta (`sm_70`) through Blackwell (`sm_120`).
+Both Conda and Docker bundle the complete toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Conda packages are available for **Linux x86_64** (`glibc >= 2.17`, `x86-64-v3`, CPU + CUDA 12 covering NVIDIA Volta `sm_70` through Blackwell `sm_120`) and **Windows x86_64** (native standalone CPU).
 
 ### Conda (Python ≥ 3.9)
 
