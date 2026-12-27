@@ -161,6 +161,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libgomp
             make
 
       - name: Build standalone Windows C++17 engines
