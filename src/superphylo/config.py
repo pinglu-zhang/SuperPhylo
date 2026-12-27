@@ -236,31 +236,39 @@ class ToolPaths:
                 if p.is_file() and os.access(p, os.X_OK):
                     return p.resolve()
             if exe_dir is not None:
+                exts = ("", ".exe") if os.name == "nt" else ("",)
                 for name in candidates:
-                    sib = exe_dir / name
-                    if sib.is_file() and os.access(sib, os.X_OK):
-                        return sib.resolve()
+                    for ext in exts:
+                        sib = exe_dir / (name + ext)
+                        if sib.is_file() and os.access(sib, os.X_OK):
+                            return sib.resolve()
             for name in candidates:
                 hit = shutil.which(name)
                 if hit:
                     return Path(hit)
             return None
 
+        exe_suffixes = ("", ".exe") if os.name == "nt" else ("",)
         return cls(
             supermuscle=find_one(
                 "SUPERPHYLO_SUPERMUSCLE",
                 ["supermuscle", "muscle"],
-                [REPO_ROOT.parent / "muscle" / "bin" / name for name in ("supermuscle", "muscle")],
+                [
+                    REPO_ROOT.parent / "muscle" / "bin" / (name + ext)
+                    for name in ("supermuscle", "muscle")
+                    for ext in exe_suffixes
+                ],
             ),
             # Prefer the public command. Older checkouts may still use a mixed-case path.
             superfasttree=find_one(
                 "SUPERPHYLO_SUPERFASTTREE",
                 ["superfasttree", "superFastTree"],
                 [
-                    REPO_ROOT.parent / d / b / exe
+                    REPO_ROOT.parent / d / b / (exe + ext)
                     for d in ("SuperFastTree", "superFastTree")
-                    for b in ("build-cpu", "build-cuda", "build")
+                    for b in ("build-cpu", "build-cuda", "build", "build/Release")
                     for exe in ("superfasttree", "superFastTree")
+                    for ext in exe_suffixes
                 ],
             ),
             veryfasttree=find_one(

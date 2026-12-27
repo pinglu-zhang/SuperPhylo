@@ -4,9 +4,11 @@ OPENMP ?= auto
 
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo Unknown)
+IS_WINDOWS := $(if $(or $(filter Windows_NT,$(OS)),$(findstring MINGW,$(UNAME_S)),$(findstring MSYS,$(UNAME_S)),$(findstring CYGWIN,$(UNAME_S))),1,)
+EXEEXT := $(if $(IS_WINDOWS),.exe,)
 
 ifeq ($(PORTABLE),1)
-  ifneq ($(filter x86_64 amd64,$(UNAME_M)),)
+  ifneq ($(filter x86_64 amd64 AMD64,$(UNAME_M)),)
     ARCH_FLAGS ?= -march=x86-64-v3
   else
     ARCH_FLAGS ?=
@@ -40,15 +42,21 @@ else
   OMP_LDFLAGS ?=
 endif
 
+ifdef IS_WINDOWS
+  WIN_STATIC_LDFLAGS ?= -static
+else
+  WIN_STATIC_LDFLAGS ?=
+endif
+
 CXXFLAGS ?= -O3 -std=c++17 $(OMP_FLAGS) $(ARCH_FLAGS) -Wall -Wextra
-LDFLAGS ?= $(OMP_LDFLAGS)
+LDFLAGS ?= $(OMP_LDFLAGS) $(WIN_STATIC_LDFLAGS)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 INSTALL ?= install
 
 BIN_DIR := bin
-TARGETS := $(BIN_DIR)/supermre $(BIN_DIR)/superphylo-diag
+TARGETS := $(BIN_DIR)/supermre$(EXEEXT) $(BIN_DIR)/superphylo-diag$(EXEEXT)
 
 .PHONY: all install clean help
 
@@ -57,16 +65,16 @@ all: $(TARGETS)
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/supermre: cpp/supermre.cpp cpp/checked_io.h | $(BIN_DIR)
+$(BIN_DIR)/supermre$(EXEEXT): cpp/supermre.cpp cpp/checked_io.h | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BIN_DIR)/superphylo-diag: cpp/superphylo_diag.cpp cpp/checked_io.h | $(BIN_DIR)
+$(BIN_DIR)/superphylo-diag$(EXEEXT): cpp/superphylo_diag.cpp cpp/checked_io.h | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 install: $(TARGETS)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
-	$(INSTALL) -m 0755 $(BIN_DIR)/supermre "$(DESTDIR)$(BINDIR)/supermre"
-	$(INSTALL) -m 0755 $(BIN_DIR)/superphylo-diag "$(DESTDIR)$(BINDIR)/superphylo-diag"
+	$(INSTALL) -m 0755 $(BIN_DIR)/supermre$(EXEEXT) "$(DESTDIR)$(BINDIR)/supermre$(EXEEXT)"
+	$(INSTALL) -m 0755 $(BIN_DIR)/superphylo-diag$(EXEEXT) "$(DESTDIR)$(BINDIR)/superphylo-diag$(EXEEXT)"
 
 clean:
 	rm -rf $(BIN_DIR) build

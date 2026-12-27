@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -29,6 +31,38 @@ inline void check_outputs(const std::vector<std::string> &inputs,
         const auto parent = fs::path(out).parent_path();
         if (!parent.empty()) fs::create_directories(parent);
     }
+}
+
+inline const char *parse_double_prefix(const char *first, const char *last, double &out) {
+    const char *const orig = first;
+    if (first >= last) return orig;
+    if (*first == '+') ++first;
+    if (first >= last) return orig;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
+    (!defined(_LIBCPP_VERSION) || _LIBCPP_VERSION >= 200000)
+    auto res = std::from_chars(first, last, out);
+    return (res.ec == std::errc{}) ? res.ptr : orig;
+#else
+    const size_t avail = static_cast<size_t>(last - first);
+    char buf[128];
+    size_t n = 0;
+    while (n < avail && n + 1 < sizeof(buf)) {
+        const unsigned char ch = static_cast<unsigned char>(first[n]);
+        if ((ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') {
+            buf[n++] = static_cast<char>(ch);
+        } else {
+            break;
+        }
+    }
+    if (n == 0) return orig;
+    buf[n] = '\0';
+    char *endp = nullptr;
+    errno = 0;
+    const double val = std::strtod(buf, &endp);
+    if (endp == buf || errno == ERANGE) return orig;
+    out = val;
+    return first + static_cast<size_t>(endp - buf);
+#endif
 }
 
 inline int parse_int_arg(const std::string &option, const std::string &text, int minimum = 1) {

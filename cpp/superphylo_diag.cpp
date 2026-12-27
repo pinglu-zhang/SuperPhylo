@@ -185,9 +185,9 @@ struct NewickParser {
         if (pos >= data.size()) throw runtime_error("Missing branch length in " + path);
         const char *a = data.data() + pos;
         double val = -1.0;
-        auto res = from_chars(a + (*a == '+'), data.data() + data.size(), val);
-        if (res.ec == errc{} && isfinite(val)) {
-            pos = (size_t)(res.ptr - data.data());
+        const char *endp = parse_double_prefix(a, data.data() + data.size(), val);
+        if (endp > a && isfinite(val)) {
+            pos = (size_t)(endp - data.data());
             return max(0.0, val);
         }
         throw runtime_error("Invalid branch length in " + path);
@@ -241,8 +241,7 @@ struct NewickParser {
                     // Support may be "0.95" or "95/100" -> take first number
                     double val = -1.0;
                     const char *s = lbl.data();
-                    auto res = from_chars(s + (*s == '+'), s + lbl.size(), val);
-                    if (res.ptr > s) t.support[cur] = val;
+                    if (parse_double_prefix(s, s + lbl.size(), val) > s) t.support[cur] = val;
                 }
                 t.length[cur] = read_length();
             } else {

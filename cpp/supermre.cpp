@@ -155,7 +155,11 @@ struct Newick {
                 u = stack.back();
                 stack.pop_back();
                 string s = label();
-                if (!s.empty()) from_chars(s.data() + (s[0] == '+'), s.data()+s.size(), support);
+                if (!s.empty()) {
+                    double parsed = -1;
+                    if (parse_double_prefix(s.data(), s.data() + s.size(), parsed) > s.data())
+                        support = parsed;
+                }
             } else {
                 u = (int)graph.size();
                 graph.emplace_back();
@@ -169,9 +173,9 @@ struct Newick {
                 if (pos == data.size()) malformed();
                 {
                     const char *a = data.data() + pos;
-                    auto end = from_chars(a + (*a == '+'), data.data()+data.size(), length);
-                    if (end.ec != errc{} || !isfinite(length)) malformed();
-                    pos = (size_t)(end.ptr - data.data());
+                    const char *endp = parse_double_prefix(a, data.data() + data.size(), length);
+                    if (endp == a || !isfinite(length)) malformed();
+                    pos = (size_t)(endp - data.data());
                     length = max(0.,length);
                 }
             }
