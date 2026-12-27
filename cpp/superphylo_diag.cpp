@@ -524,7 +524,7 @@ static int cmd_diagnose(int argc, char **argv) {
                         if (it != target_map.end()) ++local_cnt[it->second];
                     }
                 }
-                if (compute_tbe) reps[j] = move(rt);
+                if (compute_tbe) reps[j] = std::move(rt);
             } catch (const exception &ex) {
                 #pragma omp critical
                 {

@@ -1088,7 +1088,7 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
     auto votes = candidates(profile,blocks,counts);
     if (votes.empty()) {
         if (collapse_proj <= 0.0) tree.star();
-        return {move(tree.parent), move(tree.support)};
+        return {std::move(tree.parent), std::move(tree.support)};
     }
     auto anchors = landmarks(mass,votes,profile);
     if (!anchors.empty()) {
@@ -1096,7 +1096,7 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
         auto extra = candidates(clean,blocks,counts);
         for (auto &e : extra) e.tree += r;
         votes.insert(votes.end(),extra.begin(),extra.end());
-        for (auto &s : clean) profile.push_back(move(s));
+        for (auto &s : clean) profile.push_back(std::move(s));
     }
     // Raw and conditional votes are alternative estimates on the same
     // trees. The stronger estimate gets the first offer. A duplicate
@@ -1114,7 +1114,7 @@ static Resolution resolve(vector<Sample> &profile, const vector<Key> &blocks,
         tree.offer(e,profile[e.tree]);
         if ((int)tree.parent.size() == 2*d-2) break;
     }
-    return {move(tree.parent), move(tree.support)};
+    return {std::move(tree.parent), std::move(tree.support)};
 }
 
 static void install(Consensus &c, int u, const vector<int> &ch, const Resolution &res, char residual) {
@@ -1153,7 +1153,7 @@ static void refine(Consensus &c, const vector<Index> &index, const Counts &count
         vector<int> permutation;
         permutation.reserve(c.n);
         for (int u : layout.order) permutation.push_back(idx.lo[u]);
-        Ranks rank(move(permutation));
+        Ranks rank(std::move(permutation));
         auto place = [&](int v, bool outside) {
             int size = outside ? c.n-c.size[v] : c.size[v];
             int x = v < c.n ? v : idx.median(rank,{layout.begin[v],layout.end[v],outside},size);
