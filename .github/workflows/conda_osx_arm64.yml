@@ -72,6 +72,18 @@ jobs:
           set -euo pipefail
           mkdir -p recipes/supermuscle recipes/superfasttree recipes/superphylo-core conda-out
 
+          # Ensure SuperFastTree respects explicit Conda OpenMP flags rather than runner Homebrew libomp.
+          python3 - "${GITHUB_WORKSPACE}/src/superFastTree/CMakeLists.txt" <<'PYEOF'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          txt = p.read_text()
+          old = 'if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")'
+          new = 'if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT OpenMP_CXX_FLAGS)'
+          if old in txt and new not in txt:
+              p.write_text(txt.replace(old, new, 1))
+          PYEOF
+
           cat > recipes/supermuscle/recipe.yaml <<EOF
           package:
             name: supermuscle
@@ -90,7 +102,8 @@ jobs:
                 make -j"\$(sysctl -n hw.ncpu)" \
                   CPU_ONLY=1 \
                   PORTABLE=1 \
-                  CXX="\$CXX" \
+                  CXX=/usr/bin/clang++ \
+                  ARCH_FLAGS="-mmacosx-version-min=11.0" \
                   OMP_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
                   OMP_LDFLAGS="-L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib" \
                   BUILD="\$SRC_DIR/obj/supermuscle" \
@@ -105,12 +118,10 @@ jobs:
                 fi
 
           requirements:
-            build:
-              - clangxx_osx-arm64
-              - make
             host:
               - llvm-openmp
             run:
+              - __osx >=11.0
               - llvm-openmp
 
           tests:
@@ -138,12 +149,11 @@ jobs:
             script:
               - |
                 set -euxo pipefail
-                # Ensure Conda llvm-openmp is used rather than any runner Homebrew libomp.
-                python3 -c "from pathlib import Path; p=Path('CMakeLists.txt'); t=p.read_text(); o='if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")'; n='if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES \"Clang\" AND NOT OpenMP_CXX_FLAGS)'; p.write_text(t.replace(o, n, 1) if o in t and n not in t else t)"
                 cmake -S . -B build \
                   -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_C_COMPILER="\$CC" \
-                  -DCMAKE_CXX_COMPILER="\$CXX" \
+                  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+                  -DCMAKE_C_COMPILER=/usr/bin/clang \
+                  -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
                   -DCMAKE_INSTALL_PREFIX="\$PREFIX" \
                   -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
                   -DOpenMP_C_LIB_NAMES="omp" \
@@ -165,13 +175,11 @@ jobs:
 
           requirements:
             build:
-              - clang_osx-arm64
-              - clangxx_osx-arm64
               - cmake >=3.20,<4
-              - make
             host:
               - llvm-openmp
             run:
+              - __osx >=11.0
               - llvm-openmp
 
           tests:
@@ -200,10 +208,9 @@ jobs:
               - |
                 set -euxo pipefail
                 make -j"\$(sysctl -n hw.ncpu)" \
-                  PORTABLE=1 \
-                  CXX="\$CXX" \
-                  CXXFLAGS="\${CXXFLAGS:-} -O3 -std=c++17 -Xpreprocessor -fopenmp -I\$PREFIX/include -Wall -Wextra" \
-                  LDFLAGS="\${LDFLAGS:-} -L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib"
+                  CXX=/usr/bin/clang++ \
+                  CXXFLAGS="-O3 -std=c++17 -mmacosx-version-min=11.0 -Xpreprocessor -fopenmp -I\$PREFIX/include -Wall -Wextra" \
+                  LDFLAGS="-L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib"
                 make install PREFIX="\$PREFIX"
                 for bin in "\$PREFIX/bin/supermre" "\$PREFIX/bin/superphylo-diag"; do
                   otool -L "\$bin"
@@ -214,12 +221,10 @@ jobs:
                 done
 
           requirements:
-            build:
-              - clangxx_osx-arm64
-              - make
             host:
               - llvm-openmp
             run:
+              - __osx >=11.0
               - llvm-openmp
 
           tests:
@@ -237,14 +242,17 @@ jobs:
         shell: bash -el {0}
         run: |
           set -euo pipefail
-          export SDKROOT="$(xcrun --show-sdk-path)"
-          export CONDA_BUILD_SYSROOT="$SDKROOT"
           for pkg in supermuscle superfasttree superphylo-core; do
             echo "=== Building $pkg (osx-arm64) ==="
-            rattler-build build \
+            if ! rattler-build build \
               --recipe "recipes/${pkg}/recipe.yaml" \
               --output-dir conda-out \
-              --channel conda-forge
+              --channel conda-forge > "build_${pkg}.log" 2>&1; then
+              tail -n 30 "build_${pkg}.log" | while IFS= read -r line; do echo "::error::[$pkg] $line"; done
+              cat "build_${pkg}.log"
+              exit 1
+            fi
+            tail -n 20 "build_${pkg}.log"
           done
           ls -lh conda-out/osx-arm64/
 
@@ -254,19 +262,26 @@ jobs:
           ANACONDA_CHANNEL: ${{ inputs.anaconda_channel || 'malab' }}
         run: |
           set -euo pipefail
-          micromamba create -y -n smoke \
-            -c "file://${GITHUB_WORKSPACE}/conda-out" \
-            -c "${ANACONDA_CHANNEL}" \
-            -c conda-forge \
-            superphylo
-          micromamba run -n smoke superphylo --version
-          micromamba run -n smoke superphylo check --strict --json
-          micromamba run -n smoke superphylo run \
-            -i src/SuperPhylo/examples/toy_20seq/seqs.fa \
-            -o "${RUNNER_TEMP}/osx_conda_smoke" \
-            -k 3 -t 2 --device cpu
-          test -s "${RUNNER_TEMP}/osx_conda_smoke/superphylo.nwk"
-          test -s "${RUNNER_TEMP}/osx_conda_smoke/report.md"
+          if ! (
+            micromamba create -y -n smoke \
+              -c "file://${GITHUB_WORKSPACE}/conda-out" \
+              -c "${ANACONDA_CHANNEL}" \
+              -c conda-forge \
+              superphylo
+            micromamba run -n smoke superphylo --version
+            micromamba run -n smoke superphylo check --strict --json
+            micromamba run -n smoke superphylo run \
+              -i src/SuperPhylo/examples/toy_20seq/seqs.fa \
+              -o "${RUNNER_TEMP}/osx_conda_smoke" \
+              -k 3 -t 2 --device cpu
+            test -s "${RUNNER_TEMP}/osx_conda_smoke/superphylo.nwk"
+            test -s "${RUNNER_TEMP}/osx_conda_smoke/report.md"
+          ) > smoke.log 2>&1; then
+            tail -n 30 smoke.log | while IFS= read -r line; do echo "::error::[smoke] $line"; done
+            cat smoke.log
+            exit 1
+          fi
+          tail -n 25 smoke.log
 
       - name: Upload osx-arm64 .conda packages as workflow artifact
         uses: actions/upload-artifact@v4
