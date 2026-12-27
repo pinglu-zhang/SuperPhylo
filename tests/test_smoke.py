@@ -1373,8 +1373,10 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 run_pipeline(cfg)
             m2.write_text(">A:1\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n", encoding="utf-8")
             cfg.msa_inputs = [m2]
+            cfg.sanitize_ids = "never"
             with self.assertRaisesRegex(ValueError, "Unsafe Newick"):
                 run_pipeline(cfg)
+            cfg.sanitize_ids = "auto"
 
             # 2. Heartbeat logs progress & live log path for slow subprocesses
             log = root / "slow.log"
@@ -1727,6 +1729,135 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 sp = json.loads((ana_pos / "supplementary" / "summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(sp["support_kind"], "sh")
                 self.assertGreater(sp["diagnostics"]["tiers"]["deep"]["red_sh"], 0)
+
+    def test_p0_p1_taxonomy_bom_csv_overlap_nonfasta_msa_sanitize_and_tty_summary(self) -> None:
+        tools = ToolPaths.discover()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Non-FASTA format detection in QC and --msa mode
+            for fname, content, expected_fmt in (
+                ("aln.phy", " 4 8\nA ACGTACGT\nB ACGTACGA\nC TCGTACGT\nD TCGTACGA\n", "PHYLIP"),
+                ("aln.nex", "#NEXUS\nBEGIN DATA;\nEND;\n", "NEXUS"),
+                ("aln.sto", "# STOCKHOLM 1.0\nA ACGT\n//\n", "Stockholm"),
+                ("aln.aln", "CLUSTAL W (1.81) multiple sequence alignment\n\nA ACGT\n", "Clustal"),
+                ("reads.fq", "@read1\nACGT\n+\nIIII\n", "FASTQ"),
+            ):
+                p = root / fname
+                p.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, expected_fmt):
+                    run_input_qc(p, root / f"qc_{fname}")
+                cfg_bad = RunConfig(output_dir=root / f"out_{fname}", msa_inputs=[p], until="trim", tools=ToolPaths())
+                with self.assertRaisesRegex(ValueError, expected_fmt):
+                    run_pipeline(cfg_bad)
+
+            phy_dir = root / "phy_only"
+            phy_dir.mkdir()
+            (phy_dir / "rep1.phy").write_text("4 4\nA ACGT\nB ACGA\nC TCGT\nD TCGA\n", encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "non-FASTA"):
+                run_pipeline(RunConfig(output_dir=root / "out_phy_dir", msa_inputs=[phy_dir], until="trim", tools=ToolPaths()))
+
+            # 2. Taxonomy with UTF-8 BOM + CSV + quoted comma + trailing spaces (both Python & C++)
+            tree = root / "t.nwk"
+            tree.write_text("((A1:0.1,A2:0.1)0.99:0.2,(B1:0.1,B2:0.1)0.98:0.2,U1:0.2);\n", encoding="utf-8")
+            csv_bom = root / "tax_excel.csv"
+            csv_bom.write_bytes(
+                b"\xef\xbb\xbfleaf_id,phylum,class\r\n"
+                b"A1 , \"Alpha, group 1\" , C1 \r\n"
+                b"A2 , \"Alpha, group 1\" , C1 \r\n"
+                b"B1,Beta,C2\r\n"
+                b"B2,Beta,C2\r\n"
+            )
+            for backend_bin in ([None, tools.superphylo_diag] if tools.superphylo_diag else [None]):
+                with patch.object(ToolPaths, "discover", return_value=ToolPaths()):
+                    res_tax = evaluate_taxonomy_multi_rank(tree, csv_bom, diag_bin=backend_bin, quiet=True)
+                self.assertEqual(res_tax["id_overlap"]["n_matched_leaves"], 4)
+                self.assertEqual(res_tax["ranks"]["phylum"]["monophyletic"], 2)
+                self.assertIn("Alpha, group 1", res_tax["ranks"]["phylum"]["per_taxon_f1"])
+            if tools.superphylo_diag:
+                direct = subprocess.run(
+                    [str(tools.superphylo_diag), "taxonomy", "--tree", str(tree), "--tax", str(csv_bom), "--col", "phylum"],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("Alpha, group 1", json.loads(direct.stdout)["per_taxon_f1"])
+
+            pl_csv = evaluate_novel_placement_multi_rank(tree, csv_bom)
+            self.assertIsNotNone(pl_csv)
+            self.assertEqual(pl_csv["ranks"]["phylum"]["n_query_leaves"], 1)
+            self.assertEqual(pl_csv["ranks"]["phylum"]["n_known_leaves"], 4)
+
+            # 3. Zero-overlap taxonomy emits clear warning in stderr & report.md and suppresses bogus placement
+            bad_tax = root / "mismatch.tsv"
+            bad_tax.write_text("leaf_id\tphylum\nX1\tP1\nX2\tP1\nX3\tP2\nX4\tP2\n", encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                res_zero = evaluate_taxonomy_multi_rank(tree, bad_tax, diag_bin=tools.superphylo_diag, quiet=False)
+            self.assertEqual(res_zero["id_overlap"]["n_matched_leaves"], 0)
+            self.assertIn("matched 0/5 tree leaves", err_buf.getvalue())
+            self.assertIsNone(evaluate_novel_placement_multi_rank(tree, bad_tax))
+            rep_zero = generate_markdown_report(
+                {"output_tree": str(tree), "root_method": "none", "taxonomy": res_zero},
+                root / "zero_report.md",
+            ).read_text(encoding="utf-8")
+            self.assertIn("Taxonomy ID warning", rep_zero)
+            self.assertIn("--root minvar", rep_zero)
+
+            # 4. --msa mode automatically sanitizes and restores Newick-unsafe IDs
+            if os.name == "posix" and tools.supermre and tools.superphylo_diag:
+                m_uns = root / "msa_unsafe.afa"
+                m_uns.write_text(
+                    ">Virus|A:1\nACGT\n>Virus|B(2)\nACGA\n>Virus|C;3\nTCGT\n>Virus|D:4\nTCGA\n",
+                    encoding="utf-8",
+                )
+                stub_sft = root / "stub_sft"
+                stub_sft.write_text(
+                    "#!/bin/sh\ncase $1 in --version) echo 'SuperFastTree 1.0.0'; exit 0;; esac\n"
+                    "while [ \"$1\" != '-out' ]; do shift; done\n"
+                    "echo '((SP0000001:0.1,SP0000002:0.1)0.99:0.2,SP0000003:0.1,SP0000004:0.1);' > \"$2\"\n",
+                    encoding="utf-8",
+                )
+                stub_sft.chmod(0o755)
+                msa_tools = ToolPaths(superfasttree=stub_sft, supermre=tools.supermre,
+                                      superphylo_diag=tools.superphylo_diag)
+                msa_out = root / "msa_san_out"
+                msa_res = run_pipeline(RunConfig(
+                    msa_inputs=[m_uns], output_dir=msa_out, tools=msa_tools,
+                    threads=1, quiet=True,
+                ))
+                self.assertEqual(msa_res["root_method"], "none")
+                self.assertEqual(
+                    set(build_leaf_hash_map(msa_out / "superphylo.nwk")[0]),
+                    {"Virus|A:1", "Virus|B(2)", "Virus|C;3", "Virus|D:4"},
+                )
+                self.assertIn("--root minvar", (msa_out / "report.md").read_text(encoding="utf-8"))
+
+            # 5. Interactive TTY prints concise human summary; --json forces JSON even on a TTY
+            class _TtyIO(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            tty_out = _TtyIO()
+            with redirect_stdout(tty_out):
+                self.assertEqual(cli_main(["check"]), 0)
+            self.assertIn("environment check", tty_out.getvalue())
+            self.assertNotIn("{", tty_out.getvalue())
+
+            tty_json = _TtyIO()
+            with redirect_stdout(tty_json):
+                self.assertEqual(cli_main(["check", "--json"]), 0)
+            self.assertEqual(json.loads(tty_json.getvalue())["superphylo_version"], __version__)
+
+            tty_ana = _TtyIO()
+            ana_dir = root / "tty_ana_out"
+            with redirect_stdout(tty_ana):
+                self.assertEqual(cli_main(["analyze", str(tree), "-o", str(ana_dir), "-q"]), 0)
+            self.assertIn("SuperPhylo analyze complete", tty_ana.getvalue())
+            self.assertIn("report.md", tty_ana.getvalue())
+
+            tty_ana_json = _TtyIO()
+            with redirect_stdout(tty_ana_json):
+                self.assertEqual(cli_main(["analyze", str(tree), "-o", str(ana_dir), "-q", "--json"]), 0)
+            self.assertEqual(json.loads(tty_ana_json.getvalue())["output_tree"], str(tree))
 
 
 if __name__ == "__main__":

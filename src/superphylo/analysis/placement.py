@@ -572,7 +572,7 @@ def evaluate_novel_placement_multi_rank(
             placement_tsv=p_tsv,
             novel_clades_tsv=n_tsv,
         )
-        if res["n_query_leaves"] > 0:
+        if res["n_query_leaves"] > 0 and res["n_known_leaves"] > 0:
             any_queries = True
             ranks_out[rname] = res
 

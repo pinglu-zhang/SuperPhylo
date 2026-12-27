@@ -1,11 +1,47 @@
 CXX ?= g++
 PORTABLE ?= 0
+OPENMP ?= auto
+
+UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+UNAME_M := $(shell uname -m 2>/dev/null || echo Unknown)
+
 ifeq ($(PORTABLE),1)
-ARCH_FLAGS ?= -march=x86-64-v3
+  ifneq ($(filter x86_64 amd64,$(UNAME_M)),)
+    ARCH_FLAGS ?= -march=x86-64-v3
+  else
+    ARCH_FLAGS ?=
+  endif
 else
-ARCH_FLAGS ?=
+  ARCH_FLAGS ?=
 endif
-CXXFLAGS ?= -O3 -std=c++17 -fopenmp $(ARCH_FLAGS) -Wall -Wextra
+
+ifeq ($(OPENMP),0)
+  OMP_FLAGS ?= -Wno-unknown-pragmas
+  OMP_LDFLAGS ?=
+else ifeq ($(OPENMP),1)
+  OMP_FLAGS ?= -fopenmp
+  OMP_LDFLAGS ?=
+else ifeq ($(UNAME_S),Darwin)
+  ifeq ($(shell echo 'int main(){return 0;}' | $(CXX) -x c++ -fopenmp - -o /dev/null 2>/dev/null && echo ok),ok)
+    OMP_FLAGS ?= -fopenmp
+    OMP_LDFLAGS ?=
+  else ifneq ($(wildcard /opt/homebrew/opt/libomp/include/omp.h),)
+    OMP_FLAGS ?= -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include
+    OMP_LDFLAGS ?= -L/opt/homebrew/opt/libomp/lib -lomp
+  else ifneq ($(wildcard /usr/local/opt/libomp/include/omp.h),)
+    OMP_FLAGS ?= -Xpreprocessor -fopenmp -I/usr/local/opt/libomp/include
+    OMP_LDFLAGS ?= -L/usr/local/opt/libomp/lib -lomp
+  else
+    OMP_FLAGS ?= -Wno-unknown-pragmas
+    OMP_LDFLAGS ?=
+  endif
+else
+  OMP_FLAGS ?= -fopenmp
+  OMP_LDFLAGS ?=
+endif
+
+CXXFLAGS ?= -O3 -std=c++17 $(OMP_FLAGS) $(ARCH_FLAGS) -Wall -Wextra
+LDFLAGS ?= $(OMP_LDFLAGS)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -22,10 +58,10 @@ $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
 $(BIN_DIR)/supermre: cpp/supermre.cpp cpp/checked_io.h | $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BIN_DIR)/superphylo-diag: cpp/superphylo_diag.cpp cpp/checked_io.h | $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 install: $(TARGETS)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
@@ -42,6 +78,7 @@ help:
 	@echo "  clean     Remove bin/ and build/"
 	@echo ""
 	@echo "Variables:"
-	@echo "  PORTABLE=1        Enable -march=x86-64-v3 portable x86_64 build"
+	@echo "  PORTABLE=1        Enable -march=x86-64-v3 on x86_64 hosts (no-op on ARM64)"
+	@echo "  OPENMP=auto|1|0   Control OpenMP support (auto detects macOS Clang / libomp)"
 	@echo "  PREFIX=/usr/local Installation prefix"
 	@echo "  DESTDIR=          Optional packaging staging root"

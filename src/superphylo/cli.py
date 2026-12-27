@@ -72,11 +72,20 @@ def _detect_environment(engine: str = "superfasttree") -> Dict:
     tdict = tools.as_dict()
     hints: Dict[str, str] = {}
     if not tools.supermre or not tools.superphylo_diag:
-        hints["native_kernels"] = "Run `make` (or `make PORTABLE=1`) in the SuperPhylo root to build bin/supermre & bin/superphylo-diag."
+        hints["native_kernels"] = (
+            "Install via Conda (`conda install -c malab -c conda-forge superphylo`) or "
+            "build from source (`make && make install` in the SuperPhylo repo)."
+        )
     if not tools.supermuscle:
-        hints["supermuscle"] = "Install SuperMUSCLE (https://github.com/pinglu-zhang/SuperMUSCLE) or set SUPERPHYLO_SUPERMUSCLE."
+        hints["supermuscle"] = (
+            "Install via Conda (`conda install -c malab -c conda-forge supermuscle`), "
+            "from https://github.com/pinglu-zhang/SuperMUSCLE, or set SUPERPHYLO_SUPERMUSCLE."
+        )
     if not tools.superfasttree and not tools.veryfasttree:
-        hints["tree_engine"] = "Install SuperFastTree (https://github.com/pinglu-zhang/SuperFastTree) or set SUPERPHYLO_SUPERFASTTREE."
+        hints["tree_engine"] = (
+            "Install via Conda (`conda install -c malab -c conda-forge superfasttree`), "
+            "from https://github.com/pinglu-zhang/SuperFastTree, or set SUPERPHYLO_SUPERFASTTREE."
+        )
     probes = {name: tools.probe(name) for name in tdict}
     core = all(probes[name]["ok"] for name in ("supermre", "superphylo_diag"))
     cpu = core and probes["supermuscle"]["ok"] and probes[engine]["ok"]
@@ -137,7 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Speed/accuracy preset: fast (K=9), balanced (K=25, default), accurate (K=25 + refit)",
     )
     g_run_core.add_argument("--tax", type=Path, default=None,
-                            help="Taxonomy TSV for monophyly/Clade F1 and automatic novel-sequence placement")
+                            help="Taxonomy TSV/CSV for monophyly/Clade F1 and automatic novel-sequence placement")
 
     g_run_opt = p_run.add_argument_group("Rooting & optional exports")
     g_run_opt.add_argument(
@@ -226,6 +235,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Print the JSON plan without writing files or running external tools")
     g_run_adv.add_argument("--force", action="store_true", help="Ignore checkpoints and rerun from scratch")
     g_run_adv.add_argument("-q", "--quiet", action="store_true", help="Suppress stage progress messages on stderr")
+    g_run_adv.add_argument("--json", action="store_true",
+                           help="Print machine-readable JSON summary to stdout (default when stdout is redirected)")
 
     # 2. analyze
     p_ana = sub.add_parser(
@@ -244,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     g_ana_core.add_argument("-r", "--replicates", nargs="+", default=None,
                             help="Replicate trees (or @trees.list; auto-loaded when target is a run directory)")
     g_ana_core.add_argument("--tax", type=Path, default=None,
-                            help="Taxonomy TSV for monophyly/F1, shattered-clade anatomy & novel placement")
+                            help="Taxonomy TSV/CSV for monophyly/F1, shattered-clade anatomy & novel placement")
     g_ana_core.add_argument("-o", "--output", type=Path, default=None,
                             help="Output directory for report.md, visualization/ & supplementary/")
 
@@ -290,11 +301,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_ana_adv.add_argument("-t", "--threads", type=int, default=None, help="Threads for native C++ diagnostics")
     g_ana_adv.add_argument("-q", "--quiet", action="store_true", help="Suppress non-JSON progress messages on stderr")
+    g_ana_adv.add_argument("--json", action="store_true",
+                           help="Print machine-readable JSON summary to stdout (default when stdout is redirected)")
 
     # 3. check
     check = sub.add_parser("check", help="Inspect tool identities and CPU and GPU readiness")
     check.add_argument("--strict", action="store_true", help="Fail if required tools are unavailable")
     check.add_argument("--engine", choices=["superfasttree", "veryfasttree"], default="superfasttree")
+    check.add_argument("--json", action="store_true",
+                       help="Print machine-readable JSON to stdout (default when stdout is redirected)")
 
     for command in (p_run, p_ana, check):
         command.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
@@ -351,11 +366,130 @@ def _warn_if_consensus_analyzed_as_sh(target_tree: Path, diag_dir: Optional[Path
         )
 
 
+def _format_completion_summary(command: str, payload: Dict, *, out_dir: Optional[Path] = None) -> str:
+    """Format a concise human-readable summary for interactive terminal sessions."""
+    if command == "check":
+        hw = payload.get("hardware", {})
+        gpus = hw.get("gpus") or []
+        gpu_str = f"{len(gpus)} ({', '.join(gpus[:2])})" if gpus else "0"
+        lines = [
+            f"SuperPhylo {payload.get('superphylo_version', __version__)} environment check",
+            f"  Core engines (supermre, superphylo-diag) : {'READY' if payload.get('ready_core') else 'MISSING'}",
+            f"  End-to-end CPU pipeline ({payload.get('engine', 'superfasttree')}) : {'READY' if payload.get('ready_cpu') else 'MISSING'}",
+            f"  End-to-end GPU pipeline                  : {'READY' if payload.get('ready_gpu') else 'UNAVAILABLE'}",
+            f"  Hardware                                 : {hw.get('cpu_threads', 0)} CPU threads, {gpu_str} GPU(s)",
+            "  Tools:",
+        ]
+        probes = payload.get("probes") or {}
+        for name in ("supermuscle", "superfasttree", "veryfasttree", "supermre", "superphylo_diag", "zstd"):
+            pr = probes.get(name)
+            if not pr:
+                continue
+            label = "superphylo-diag" if name == "superphylo_diag" else name
+            if pr.get("ok"):
+                mode = " [CUDA]" if pr.get("gpu") else ""
+                ver = pr.get("version") or ""
+                lines.append(f"    {label:<16}: {pr.get('path')} (v{ver}{mode})")
+            elif name in ("veryfasttree", "zstd"):
+                lines.append(f"    {label:<16}: not installed (optional)")
+            else:
+                lines.append(f"    {label:<16}: MISSING")
+        hints = payload.get("install_hints") or {}
+        if hints:
+            lines.append("  Next steps:")
+            for k, v in hints.items():
+                lines.append(f"    - {k}: {v}")
+        return "\n".join(lines)
+
+    if payload.get("mode") == "shard":
+        sel = payload.get("selected_replicates") or []
+        return (
+            f"SuperPhylo shard complete ({len(sel)} replicate(s): {', '.join(sel[:5])})\n"
+            f"  Stage reached : {payload.get('until', 'tree')}\n"
+            f"  Output dir    : {out_dir}"
+        )
+
+    lines: List[str] = [f"SuperPhylo {command} complete"]
+    if payload.get("output_tree"):
+        n_leaves = payload.get("output_tree_leaves") or (payload.get("topology") or {}).get("n_leaves")
+        rt = payload.get("rooting") or {}
+        if rt.get("rooted"):
+            root_note = f"rooted: {rt.get('method', 'outgroup')}"
+        elif payload.get("root_method") == "none":
+            root_note = "unrooted"
+        else:
+            root_note = ""
+        meta_parts = []
+        if n_leaves:
+            meta_parts.append(f"{n_leaves:,} leaves")
+        if root_note:
+            meta_parts.append(root_note)
+        meta_s = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        lbl = "Primary tree" if command == "run" else "Target tree"
+        lines.append(f"  {lbl:<14}: {payload['output_tree']}{meta_s}")
+    if payload.get("report_md"):
+        lines.append(f"  {'Report':<14}: {payload['report_md']}")
+    nhx = payload.get("nhx")
+    if isinstance(nhx, str):
+        lines.append(f"  {'Viewing tree':<14}: {nhx}  (open in FigTree / Dendroscope / ggtree)")
+
+    diag = payload.get("diagnostics_consensus") or payload.get("diagnostics")
+    if diag:
+        deep = (diag.get("tiers") or {}).get("deep", {})
+        d_tot = deep.get("total", 0)
+        d_grn = deep.get("green", 0)
+        if d_tot > 0:
+            pct = 100.0 * d_grn / d_tot
+            lines.append(
+                f"  {'Deep backbone':<14}: {d_grn:,}/{d_tot:,} ({pct:.1f}%) Green  |  "
+                f"Mean EBC = {deep.get('mean_ebc', 0.0):.4f}  |  "
+                f"TBE true-conflict = {deep.get('tbe_true_conflict', 0):,}"
+            )
+    sh_diag = payload.get("diagnostics_single_tree") or (diag if (diag and diag.get("support_kind") == "sh") else None)
+    if sh_diag and sh_diag.get("support_kind") == "sh":
+        tiers = sh_diag.get("tiers") or {}
+        red = tiers.get("deep", {}).get("red_sh", 0) + tiers.get("mid", {}).get("red_sh", 0)
+        rogue_hint = " (see supplementary/rogue_taxa.tsv)" if payload.get("rogue_taxa_tsv") else ""
+        lines.append(f"  {'Risk audit':<14}: {red:,} mid/deep Red-SH false-confidence split(s){rogue_hint}")
+
+    tax = payload.get("taxonomy")
+    if tax and tax.get("ranks"):
+        rname, rinfo = next(iter(tax["ranks"].items()))
+        ov = tax.get("id_overlap") or {}
+        if ov and ov.get("n_matched_leaves") == 0:
+            lines.append(f"  {'Taxonomy':<14}: WARNING 0/{ov.get('n_tree_leaves', 0):,} tree leaves matched taxonomy IDs")
+        else:
+            lines.append(
+                f"  {'Taxonomy':<14}: {rname}: {rinfo.get('monophyletic', 0):,}/{rinfo.get('n_taxa', 0):,} "
+                f"monophyletic ({rinfo.get('monophyly_rate', 0.0):.1f}%, Mean F1 = {rinfo.get('mean_f1', 0.0):.2f}%)"
+            )
+    placement = payload.get("placement")
+    if placement and placement.get("ranks"):
+        pname, pinfo = next(iter(placement["ranks"].items()))
+        lines.append(
+            f"  {'Novel clades':<14}: {pname}: {pinfo.get('n_query_leaves', 0):,} unclassified leaf/leaves, "
+            f"{pinfo.get('n_novel_clades', 0):,} candidate novel clade(s)"
+        )
+    if out_dir is not None and (out_dir / "supplementary" / "summary.json").is_file():
+        lines.append(f"  {'Full JSON':<14}: {out_dir / 'supplementary' / 'summary.json'}")
+    elif command == "run" and not payload.get("output_tree"):
+        lines.append(f"  {'Output dir':<14}: {out_dir}")
+    return "\n".join(lines)
+
+
+def _emit_cli_output(command: str, payload: Dict, *, as_json: bool = False, out_dir: Optional[Path] = None) -> None:
+    """Print JSON for pipes/scripts/`--json`/`--dry-run`, or a concise human card on an interactive TTY."""
+    if as_json or payload.get("dry_run") or not sys.stdout.isatty():
+        print(json.dumps(payload, indent=2))
+    else:
+        print(_format_completion_summary(command, payload, out_dir=out_dir))
+
+
 def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "check":
         info = _detect_environment(args.engine)
-        print(json.dumps(info, indent=2))
+        _emit_cli_output("check", info, as_json=args.json)
         return int(args.strict and (not info["ready_end_to_end"] or bool(info["errors"])))
 
     if args.command == "analyze":
@@ -550,6 +684,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     out_dir=tax_out,
                     threads=args.threads,
                     diag_bin=tools.superphylo_diag,
+                    quiet=args.quiet,
                 )
                 placement = evaluate_novel_placement_multi_rank(
                     target_tree,
@@ -588,7 +723,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 assert supp_dir is not None
                 write_json_atomic(supp_dir / "summary.json", result)
 
-        print(json.dumps(result, indent=2))
+        _emit_cli_output("analyze", result, as_json=args.json, out_dir=out_dir)
         return 0
 
     if args.command == "run":
@@ -637,7 +772,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             quiet=args.quiet,
         )
         res = run_pipeline(cfg, dry_run=args.dry_run)
-        print(json.dumps(res, indent=2))
+        _emit_cli_output("run", res, as_json=args.json, out_dir=args.output)
         return 0
 
     return 1

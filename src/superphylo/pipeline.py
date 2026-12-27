@@ -4,24 +4,27 @@
 from __future__ import annotations
 
 import csv
+import os
 import shutil
 import tempfile
+import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from .analysis.diagnostics import (export_dual_support_tree, export_itol_annotations,
                                    export_itol_taxonomy_colorstrips, export_nhx_tree,
                                    run_diagnostics, summarize_edges_taxonomy, tsv_has_data_rows)
 from .analysis.placement import evaluate_novel_placement_multi_rank
 from .analysis.report import generate_markdown_report
-from .analysis.taxonomy import _inspect_taxonomy_columns, evaluate_taxonomy_multi_rank
+from .analysis.taxonomy import (_inspect_taxonomy_columns, evaluate_taxonomy_multi_rank,
+                                iter_taxonomy_rows)
 from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import RunConfig, parse_gpu_ids, select_replicates, stratified_replicates
 from .consensus import (build_consensus, refit_branch_lengths, restore_duplicate_leaves,
                         restore_leaf_ids, root_tree)
 from .msa import msa_spec, run_msa_ensemble
-from .qc import _has_unsafe_chars, load_seq_stats_tsv, run_input_qc
+from .qc import _has_unsafe_chars, detect_non_fasta_format, load_seq_stats_tsv, run_input_qc
 from .runner import (engine_record, file_record, load_checkpoint, log_progress, log_warning,
                      open_text_stream, read_json, recorded_input, save_checkpoint, stage_input,
                      stage_spec, write_json_atomic)
@@ -33,6 +36,9 @@ from .trim import run_msa_trimming, trim_spec
 RUN_STAGES = ("qc", "align", "trim", "tree", "supermre", "analyze")
 
 
+_NON_FASTA_MSA_EXTS = (".phy", ".phylip", ".nex", ".nexus", ".sto", ".stockholm", ".clustal", ".clustalw")
+
+
 def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
     files = []
     extensions = tuple(ext + compression for ext in MSA_EXTENSIONS for compression in ("", ".gz", ".zst"))
@@ -40,6 +46,16 @@ def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
         if p.is_dir():
             matches = sorted(x for x in p.iterdir() if x.is_file() and x.name.lower().endswith(extensions))
             if not matches:
+                other_alns = sorted(
+                    x.name for x in p.iterdir()
+                    if x.is_file() and x.name.lower().endswith(_NON_FASTA_MSA_EXTS)
+                )
+                if other_alns:
+                    sample = ", ".join(other_alns[:3])
+                    raise FileNotFoundError(
+                        f"No FASTA alignment files in {p} (found non-FASTA file(s): {sample}; "
+                        "convert PHYLIP/NEXUS/Stockholm alignments to FASTA first)"
+                    )
                 raise FileNotFoundError(f"No alignment files in {p}")
             files.extend(matches)
         else:
@@ -54,19 +70,43 @@ def _resolve_msa_inputs(inputs: List[Path]) -> List[Path]:
     return files
 
 
-def _validate_msa_inputs(inputs: List[Path], *, zstd_bin=None) -> None:
-    """Fast streaming header scan to catch unsafe Newick IDs or mismatched leaf sets before inference."""
+def _prepare_msa_inputs(
+    inputs: List[Path],
+    qc_dir: Path,
+    *,
+    sanitize_ids: str = "auto",
+    zstd_bin=None,
+    force: bool = False,
+    quiet: bool = False,
+) -> Tuple[List[Path], Dict[str, str], Optional[Path]]:
+    """Validate MSA FASTA headers and reversibly sanitize Newick-unsafe IDs when needed."""
     ref_ids = None
     ref_path = inputs[0]
+    unsafe_any: List[str] = []
     for path in inputs:
         seen = set()
         dup = []
         unsafe = []
+        saw_first = False
         with open_text_stream(path, zstd_bin=zstd_bin) as fh:
-            for line in fh:
-                if not line.startswith(">"):
+            for raw_line in fh:
+                line = raw_line.lstrip("\ufeff") if not saw_first else raw_line
+                s = line.strip()
+                if not s:
                     continue
-                header = line[1:].strip()
+                if not saw_first:
+                    saw_first = True
+                    if not s.startswith(">"):
+                        fmt = detect_non_fasta_format(s)
+                        if fmt is not None:
+                            raise ValueError(
+                                f"Detected {fmt} format in {path.name}; SuperPhylo requires FASTA alignments "
+                                "(headers starting with '>'). Please convert to FASTA first."
+                            )
+                        raise ValueError(f"Sequence data before FASTA header in MSA file: {path}")
+                if not s.startswith(">"):
+                    continue
+                header = s[1:].strip()
                 if not header:
                     raise ValueError(f"Empty FASTA header in MSA file: {path}")
                 seq_id = header.split()[0]
@@ -80,10 +120,7 @@ def _validate_msa_inputs(inputs: List[Path], *, zstd_bin=None) -> None:
         if len(seen) < 4:
             raise ValueError(f"At least 4 sequences are required in {path.name}, found {len(seen)}")
         if unsafe:
-            raise ValueError(
-                f"Unsafe Newick characters in sequence IDs of {path.name} "
-                f"(e.g. {', '.join(unsafe[:3])}). Sanitize IDs or run from unaligned FASTA (-i)."
-            )
+            unsafe_any.extend(unsafe)
         if ref_ids is None:
             ref_ids = seen
         elif seen != ref_ids:
@@ -98,6 +135,63 @@ def _validate_msa_inputs(inputs: List[Path], *, zstd_bin=None) -> None:
                 f"MSA sequence ID mismatch between {ref_path.name} ({len(ref_ids)}) and "
                 f"{path.name} ({len(seen)}): {'; '.join(parts)}"
             )
+
+    if unsafe_any and sanitize_ids == "never":
+        raise ValueError(
+            f"Unsafe Newick characters in MSA sequence IDs (e.g. {', '.join(unsafe_any[:3])}). "
+            "Use --sanitize-ids auto or always."
+        )
+
+    need_sanitize = sanitize_ids == "always" or (sanitize_ids == "auto" and bool(unsafe_any))
+    if not need_sanitize:
+        return inputs, {}, None
+
+    assert ref_ids is not None
+    ordered_orig = sorted(ref_ids)
+    orig_to_clean = {orig: f"SP{idx:07d}" for idx, orig in enumerate(ordered_orig, start=1)}
+    clean_to_orig = {clean: orig for orig, clean in orig_to_clean.items()}
+
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    clean_dir = qc_dir / "msa_clean"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    id_map_tsv = qc_dir / "id_map.tsv"
+    clean_paths = [clean_dir / f"{msa_stem(p)}.afa" for p in inputs]
+
+    done = qc_dir / "msa_sanitize.done.json"
+    spec = stage_spec("msa_sanitize", [file_record(p) for p in inputs], engine_record(None),
+                      sanitize_ids=sanitize_ids, n_ids=len(ordered_orig))
+    if not force and load_checkpoint(done, spec, [id_map_tsv, *clean_paths]):
+        return clean_paths, clean_to_orig, id_map_tsv
+
+    log_progress(
+        f"Sanitizing {len(set(unsafe_any)) or len(ordered_orig)} sequence ID(s) across {len(inputs)} MSA(s) "
+        f"(reversible map in {id_map_tsv.name})",
+        quiet=quiet,
+    )
+    tmp_suffix = f".tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_map = id_map_tsv.with_suffix(".tsv" + tmp_suffix)
+    with tmp_map.open("w", encoding="utf-8", newline="") as mf:
+        mf.write("clean_id\torig_id\n")
+        for orig in ordered_orig:
+            mf.write(f"{orig_to_clean[orig]}\t{orig}\n")
+    tmp_map.replace(id_map_tsv)
+
+    for src, dst in zip(inputs, clean_paths):
+        tmp_msa = dst.with_suffix(".afa" + tmp_suffix)
+        saw_first = False
+        with open_text_stream(src, zstd_bin=zstd_bin) as fin, tmp_msa.open("w", encoding="utf-8", newline="\n") as fout:
+            for raw_line in fin:
+                line = raw_line.lstrip("\ufeff") if not saw_first else raw_line
+                saw_first = True
+                if line.startswith(">"):
+                    seq_id = line[1:].strip().split()[0]
+                    fout.write(f">{orig_to_clean[seq_id]}\n")
+                else:
+                    fout.write(line)
+        tmp_msa.replace(dst)
+
+    save_checkpoint(done, spec, [id_map_tsv, *clean_paths])
+    return clean_paths, clean_to_orig, id_map_tsv
 
 
 def _run_settings(cfg, inputs, reps, *, dry_run):
@@ -253,19 +347,23 @@ def _map_taxonomy(path: Path, mapping: Dict[str, str], work: Path) -> Path:
     internal = {orig: clean for clean, orig in mapping.items()}
     has_header, _ = _inspect_taxonomy_columns(path)
     target = work / "qc" / "taxonomy_internal.tsv"
+    target.parent.mkdir(parents=True, exist_ok=True)
     if target.resolve() == path.resolve():
         raise ValueError(f"Mapped taxonomy destination conflicts with input {path}")
-    with path.open(encoding="utf-8") as src, target.open("w", encoding="utf-8") as dest:
-        for line in src:
-            if not line.strip():
+    with target.open("w", encoding="utf-8", newline="") as dest:
+        first = True
+        for row in iter_taxonomy_rows(path):
+            if first and has_header:
+                first = False
+                dest.write("\t".join(c.replace("\t", " ") for c in row) + "\n")
                 continue
-            if has_header:
-                dest.write(line)
-                has_header = False
-                continue
-            name, sep, ranks = line.partition("\t")
-            if name in internal and sep:
-                dest.write(internal[name] + sep + ranks)
+            first = False
+            if len(row) >= 2:
+                ranks = [c.replace("\t", " ") for c in row[1:]]
+                if row[0] in internal:
+                    dest.write(internal[row[0]] + "\t" + "\t".join(ranks) + "\n")
+                elif row[0] not in mapping:
+                    dest.write(row[0].replace("\t", " ") + "\t" + "\t".join(ranks) + "\n")
     return target
 
 
@@ -423,7 +521,7 @@ def _analyze(cfg, tree_files, working_final, working_single, mapping, summary):
             tax = _map_taxonomy(cfg.taxonomy_path, mapping, out / "work") if mapping else cfg.taxonomy_path
             summary["taxonomy"] = evaluate_taxonomy_multi_rank(
                 working_final, tax, tax_col="all", replicate_trees=tree_files, out_dir=tax_dir,
-                threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag,
+                threads=cfg.threads, diag_bin=cfg.tools.superphylo_diag, quiet=cfg.quiet,
             )
             placement = evaluate_novel_placement_multi_rank(
                 final_tree, cfg.taxonomy_path, tax_col="all",
@@ -471,8 +569,8 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
     if cfg.msa_inputs is not None:
         if cfg.until in ("qc", "align"):
             raise ValueError(f"--msa skips QC and alignment. Cannot use --until {cfg.until}.")
-        if cfg.dedup or cfg.sanitize_ids != "auto":
-            raise ValueError("--dedup and --sanitize-ids require unaligned FASTA input")
+        if cfg.dedup:
+            raise ValueError("--dedup requires unaligned FASTA input (-i)")
         inputs = _resolve_msa_inputs(cfg.msa_inputs)
         if shard_mode:
             inputs = select_replicates(inputs, cfg.replicate_filter, msa_stem)
@@ -549,19 +647,25 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         return summary
 
     if cfg.msa_inputs:
-        _validate_msa_inputs(inputs, zstd_bin=cfg.tools.zstd)
+        eff_inputs, mapping, id_map_tsv = _prepare_msa_inputs(
+            inputs, work / "qc",
+            sanitize_ids=cfg.sanitize_ids, zstd_bin=cfg.tools.zstd,
+            force=cfg.force, quiet=cfg.quiet,
+        )
+        if id_map_tsv is not None:
+            summary["qc"] = {"id_map_tsv": str(id_map_tsv)}
         alphabet = cfg.alphabet
         if alphabet == "auto":
-            detected = {detect_msa_alphabet(path, zstd_bin=cfg.tools.zstd) for path in inputs}
+            detected = {detect_msa_alphabet(path, zstd_bin=cfg.tools.zstd) for path in eff_inputs}
             if len(detected) != 1:
                 raise ValueError("MSA alphabets disagree. Check the inputs or specify --alphabet.")
             alphabet = detected.pop()
         if cfg.until != "trim":
             build_model_flags(cfg.tree_model, alphabet)
         summary["alphabet"] = alphabet
-        log_progress(f"Using {len(inputs)} supplied alignments ({alphabet})", quiet=cfg.quiet)
+        log_progress(f"Using {len(eff_inputs)} supplied alignments ({alphabet})", quiet=cfg.quiet)
         from_trim = cfg.max_gap_fraction < 1.0
-        trimmed = run_msa_trimming(inputs, work / "msa" / "trimmed", cfg) if from_trim else inputs
+        trimmed = run_msa_trimming(eff_inputs, work / "msa" / "trimmed", cfg) if from_trim else eff_inputs
     else:
         log_progress(f"[1/6 QC] Inspecting {cfg.input_fasta}", quiet=cfg.quiet)
         qc = run_input_qc(cfg.input_fasta, work / "qc", sanitize_ids=cfg.sanitize_ids,
@@ -654,6 +758,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
     eff_root_method = cfg.root_method
     if eff_root_method == "none" and working_outgroup:
         eff_root_method = "outgroup"
+    summary["root_method"] = eff_root_method
     if eff_root_method != "none":
         rooted_working = work / "consensus_rooted.nwk"
         root_meta = root_tree(working_final, rooted_working, method=eff_root_method, outgroup=working_outgroup)
@@ -725,7 +830,7 @@ def run_pipeline(cfg: RunConfig, *, dry_run: bool = False) -> Dict:
         sources.append(file_record(cfg.taxonomy_path))
     engine = cfg.tools.identity("superphylo_diag") if cfg.tools.superphylo_diag else engine_record(None)
     spec = stage_spec("analyze", sources, engine, threads=cfg.threads, support_kinds=["ebc", "sh"],
-                      report_schema=7, root_method=cfg.root_method, outgroup=cfg.outgroup,
+                      report_schema=8, root_method=cfg.root_method, outgroup=cfg.outgroup,
                       export_itol=cfg.export_itol, export_dual_support=cfg.export_dual_support,
                       export_single_tree=cfg.export_single_tree,
                       restore_duplicates=cfg.restore_duplicates,

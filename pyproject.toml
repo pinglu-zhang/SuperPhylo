@@ -10,6 +10,37 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "GPL-3.0-or-later"}
 authors = [{name = "Pinglu Zhang", email = "zpl010720@qq.com"}]
+keywords = [
+    "phylogenetics",
+    "bioinformatics",
+    "consensus-tree",
+    "multiple-sequence-alignment",
+    "perturbation-ensemble",
+    "supermre",
+    "taxonomy",
+    "novel-clades",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Homepage = "https://github.com/pinglu-zhang/SuperPhylo"
+Repository = "https://github.com/pinglu-zhang/SuperPhylo"
+Documentation = "https://github.com/pinglu-zhang/SuperPhylo/tree/main/docs"
+Issues = "https://github.com/pinglu-zhang/SuperPhylo/issues"
+Changelog = "https://github.com/pinglu-zhang/SuperPhylo/blob/main/CHANGELOG.md"
 
 [project.scripts]
 superphylo = "superphylo.cli:main"

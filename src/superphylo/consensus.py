@@ -40,7 +40,8 @@ def build_consensus(
     binary = supermre_bin or ToolPaths.discover().supermre
     if binary is None or not binary.is_file():
         raise FileNotFoundError(
-            "supermre binary not found. Build it with `make` in the SuperPhylo root "
+            "supermre binary not found. Install via Conda "
+            "(`conda install -c malab -c conda-forge superphylo`), build from source with `make && make install`, "
             "or set SUPERPHYLO_SUPERMRE."
         )
     out_nwk.parent.mkdir(parents=True, exist_ok=True)

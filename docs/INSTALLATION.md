@@ -30,6 +30,10 @@ docker pull pingluzhang/superphylo:1.0.0-cuda
 docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0-cuda \
   superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpus 0
 
+# Build locally from the repository Dockerfile (all-in-one CPU, CUDA, or core-only)
+docker build -t superphylo:latest .
+docker build --target core -t superphylo:core .
+
 # Singularity / Apptainer on HPC clusters
 singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
   superphylo check --strict
@@ -43,7 +47,7 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
 
 | Component | Minimum Requirement | Notes |
 | :--- | :--- | :--- |
-| OS | Linux x86_64 (or WSL2 / macOS with OpenMP) | Linux recommended for `/dev/shm` staging & multi-GPU runs |
+| OS | Linux x86_64 / ARM64 (or WSL2 / macOS Apple Silicon & Intel) | Linux recommended for `/dev/shm` staging & multi-GPU runs; `Makefile` auto-detects macOS Clang/OpenMP and ARM64 |
 | C++ compiler | C++17, OpenMP, floating-point `std::from_chars` | GCC 11+ with libstdc++ |
 | Python | Python 3.9+ | Uses only the Python standard library at runtime |
 | Compression *(optional)* | `zstd` CLI | Required for reading `.zst` inputs |

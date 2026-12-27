@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import os
+import re
 import threading
 from collections import Counter
 import statistics
@@ -128,6 +129,26 @@ def infer_alphabet(counts: Counter) -> str:
 
 
 NEWICK_UNSAFE_CHARS = set(":(),;'\"[]")
+_PHYLIP_HEADER_RE = re.compile(r"^\d+\s+\d+(?:\s+\S+)?$")
+
+
+def detect_non_fasta_format(first_line: str) -> Optional[str]:
+    """Identify common non-FASTA bioinformatics file headers for clearer user errors."""
+    s = first_line.lstrip("\ufeff").strip()
+    upper = s.upper()
+    if upper.startswith("#NEXUS"):
+        return "NEXUS"
+    if upper.startswith("# STOCKHOLM"):
+        return "Stockholm"
+    if upper.startswith("CLUSTAL"):
+        return "Clustal"
+    if _PHYLIP_HEADER_RE.match(s):
+        return "PHYLIP"
+    if s.startswith("@"):
+        return "FASTQ"
+    if s.startswith("("):
+        return "Newick"
+    return None
 
 
 def _has_unsafe_chars(seq_id: str) -> bool:
@@ -237,6 +258,12 @@ def run_input_qc(
                 in_seq = True
             else:
                 if not in_seq:
+                    fmt = detect_non_fasta_format(s)
+                    if fmt is not None:
+                        raise ValueError(
+                            f"Detected {fmt} format in {fasta_path.name}; SuperPhylo requires FASTA input "
+                            "(headers starting with '>'). Please convert to FASTA first."
+                        )
                     raise ValueError(f"Sequence data before FASTA header in {fasta_path}")
                 s = "".join(s.split())
                 if "*" not in s and trailing_stars == 0:

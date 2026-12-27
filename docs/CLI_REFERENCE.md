@@ -8,7 +8,7 @@ and two native commands, `supermre` and `superphylo-diag`. All three accept
 
 ## 1. `superphylo`
 
-Successful commands emit JSON on stdout. Progress goes to stderr unless `-q` is set. Errors return 1, interrupts return 130. Set `SUPERPHYLO_DEBUG=1` or add `--debug` for Python tracebacks. `check --strict` returns its readiness JSON even when the check fails.
+Interactive terminal sessions print a concise human-readable completion summary on stdout; redirected/piped stdout or `--json` emits machine-readable JSON. Progress goes to stderr unless `-q` is set. Errors return 1, interrupts return 130. Set `SUPERPHYLO_DEBUG=1` or add `--debug` for Python tracebacks. `check --strict` returns its readiness output even when the check fails.
 
 ### `superphylo check`
 
@@ -36,8 +36,8 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--msa-mode` | `super5` | `super5` or `align`. Only Super5 accepts explicit alphabet flags |
 | `--alphabet` | `auto` | `auto`, `nucleotide` or `protein` for QC and model selection |
 | `--until <stage>` | `analyze` | Stop after stage: `qc`, `align`, `trim`, `tree`, `supermre`, `analyze` |
-| `--tax <tsv>` | none | Taxonomy TSV (2-column or multi-rank) for monophyly & shattered-clade anatomy |
-| `--sanitize-ids <mode>` | `auto` | Reversibly sanitize Newick-unsafe IDs (`auto`, `always`, `never`) |
+| `--tax <tsv/csv>` | none | Taxonomy TSV or CSV (UTF-8 / BOM supported; 2-column or multi-rank) for monophyly, shattered-clade anatomy & novel-sequence placement |
+| `--sanitize-ids <mode>` | `auto` | Reversibly sanitize Newick-unsafe IDs (`auto`, `always`, `never`) for both `-i` FASTA and `--msa` inputs |
 | `--dedup` | off | FASTA only. Keep one representative per identical sequence group and write `work/qc/dedup_map.tsv`. At least four distinct sequences must remain. |
 | `--restore-duplicates` | off | With `--dedup`, graft identical sequences back onto `superphylo.nwk` as zero-length sister tips. |
 | `--root <method>` | `none` | Tree rooting applied before diagnostics and iTOL/NHX export: `none`, `midpoint`, `minvar`, `outgroup`, or `outgroup-tolerant` (falls back to optimal F1 separating edge if outgroup is non-monophyletic). |
@@ -61,6 +61,7 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--export-single-tree` | off | Copy restored first-replicate ML tree to `supplementary/single_tree.nwk` |
 | `--force` | off | Ignore completed checkpoints and rerun from scratch |
 | `-q`, `--quiet` | off | Suppress stage progress logs on `stderr` |
+| `--json` | off | Force machine-readable JSON output on `stdout` (automatic when stdout is redirected) |
 
 Refit logs are saved in `work/logs/refit.log`. Changed leaf sets, nonzero normalized RF distance or incomplete EBC transfer fail the run. A skipped refit emits a warning and records the reason in `summary.json` and `report.md`.
 
@@ -91,7 +92,7 @@ Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --ta
 | `--tree <nwk>` | none | Target Newick tree file (alternative to positional `[target]`) |
 | `--support-kind` | `auto` | Internal label type: `auto` (detects `ebc` vs `sh`), `sh`, `ebc`, `bootstrap`, or `unknown`. Only `sh` enables Gold and Red-SH. |
 | `-r`, `--replicates <nwk... \| @list>` | auto (`run` dir) | Replicate Newick trees (or `@trees.list` file, one path per line) |
-| `--tax <tsv>` | none | Taxonomy TSV (first column = `leaf_id`, remaining columns = ranks) |
+| `--tax <tsv/csv>` | none | Taxonomy TSV or CSV (UTF-8 / BOM supported; first column = `leaf_id`, remaining columns = ranks) |
 | `--tax-col` | `all` | Name such as `phylum` or 0-based index (0 is reserved for leaf IDs, 1 is the first rank) |
 | `--min-clade-size <int>` | `2` | Minimum leaves per taxon included in taxonomy scoring |
 | `--shattered-cut <float>` | `0.80` | Clade F1 threshold below which a taxon is flagged as shattered |
@@ -111,6 +112,7 @@ Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --ta
 | `-t`, `--threads <int>` | auto | OpenMP threads for native C++ kernels |
 | `-o`, `--output <dir>` | none | Output directory (`report.md` at root; `visualization/` for NHX & optional overlays; `supplementary/` for TSVs & `summary.json`) |
 | `-q`, `--quiet` | off | Suppress non-JSON progress logs on `stderr` |
+| `--json` | off | Force machine-readable JSON output on `stdout` (automatic when stdout is redirected) |
 
 ---
 

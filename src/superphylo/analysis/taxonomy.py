@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import csv
 import statistics
+import tempfile
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..config import ToolPaths
-from ..runner import parse_native_json, run_command
-from .topology import parse_newick
+from ..runner import log_warning, parse_native_json, run_command
+from .topology import build_leaf_hash_map, parse_newick
 
 _HEADER_SENTINELS = {"leaf_id", "id", "seq_id", "taxon_id", "taxon", "tip", "name", "sequence"}
 
@@ -21,24 +22,68 @@ _DETAIL_COLUMNS = [
 ]
 
 
-def _inspect_taxonomy_columns(path: Path) -> Tuple[bool, List[str]]:
-    """Inspect whether `path` has a header row and return rank column names (excluding col 0)."""
-    with path.open("r", encoding="utf-8", errors="replace") as f:
+def detect_taxonomy_delimiter(path: Path) -> str:
+    """Detect whether a taxonomy table uses tabs (default) or commas (CSV)."""
+    with path.open("r", encoding="utf-8-sig", errors="replace") as f:
         for line in f:
             s = line.rstrip("\r\n")
-            if not s:
+            if not s.strip():
                 continue
-            cols = s.split("\t")
-            if len(cols) < 2:
-                return False, []
-            if cols[0].strip().lower() in _HEADER_SENTINELS:
-                names = [c.strip() or f"rank_{i}" for i, c in enumerate(cols[1:], start=1)]
-                if len(set(names)) != len(names):
-                    raise ValueError(f"Duplicate taxonomy rank names in {path}")
-                return True, names
-            if len(cols) == 2:
-                return False, ["taxon"]
-            return False, [f"rank_{i}" for i in range(1, len(cols))]
+            if "\t" in s:
+                return "\t"
+            if "," in s:
+                return ","
+            return "\t"
+    return "\t"
+
+
+def iter_taxonomy_rows(path: Path) -> Iterator[List[str]]:
+    """Yield parsed rows from a TSV or CSV taxonomy file (handling UTF-8 BOM cleanly)."""
+    delim = detect_taxonomy_delimiter(path)
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        if delim == ",":
+            for row in csv.reader(f, delimiter=",", skipinitialspace=True):
+                if any(cell.strip() for cell in row):
+                    yield [cell.strip() for cell in row]
+        else:
+            for line in f:
+                s = line.rstrip("\r\n")
+                if not s.strip():
+                    continue
+                yield [cell.strip() for cell in s.split("\t")]
+
+
+def _needs_tsv_normalization(path: Path) -> bool:
+    """Return True if `path` has a UTF-8 BOM or comma delimiter that should be normalized for native tools."""
+    with path.open("rb") as fb:
+        if fb.read(3) == b"\xef\xbb\xbf":
+            return True
+    return detect_taxonomy_delimiter(path) != "\t"
+
+
+def _write_normalized_tsv(src: Path, dst: Path) -> Path:
+    """Write a clean UTF-8 tab-separated copy of a TSV/CSV/BOM taxonomy table."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with dst.open("w", encoding="utf-8", newline="") as out:
+        for row in iter_taxonomy_rows(src):
+            cleaned = [c.replace("\t", " ").replace("\r", " ").replace("\n", " ") for c in row]
+            out.write("\t".join(cleaned) + "\n")
+    return dst
+
+
+def _inspect_taxonomy_columns(path: Path) -> Tuple[bool, List[str]]:
+    """Inspect whether `path` has a header row and return rank column names (excluding col 0)."""
+    for cols in iter_taxonomy_rows(path):
+        if len(cols) < 2:
+            return False, []
+        if cols[0].strip().lower() in _HEADER_SENTINELS:
+            names = [c.strip() or f"rank_{i}" for i, c in enumerate(cols[1:], start=1)]
+            if len(set(names)) != len(names):
+                raise ValueError(f"Duplicate taxonomy rank names in {path}")
+            return True, names
+        if len(cols) == 2:
+            return False, ["taxon"]
+        return False, [f"rank_{i}" for i in range(1, len(cols))]
     return False, []
 
 
@@ -53,21 +98,16 @@ def _rank_index(col: str, names: List[str]) -> int:
 
 
 def load_taxonomy_tsv(path: Path, col_index: int = 1, skip_header: bool = False) -> Dict[str, str]:
-    """Load `leaf_id -> taxon_label` from column `col_index` of a TSV file."""
+    """Load `leaf_id -> taxon_label` from column `col_index` of a TSV or CSV file."""
     mapping: Dict[str, str] = {}
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        first = True
-        for line in f:
-            s = line.rstrip("\r\n")
-            if not s:
+    first = True
+    for parts in iter_taxonomy_rows(path):
+        if first:
+            first = False
+            if skip_header or (parts and parts[0].strip().lower() in _HEADER_SENTINELS):
                 continue
-            parts = s.split("\t")
-            if first:
-                first = False
-                if skip_header or (parts and parts[0].strip().lower() in _HEADER_SENTINELS):
-                    continue
-            if len(parts) > col_index and parts[0] and parts[col_index]:
-                mapping[parts[0]] = parts[col_index]
+        if len(parts) > col_index and parts[0] and parts[col_index]:
+            mapping[parts[0]] = parts[col_index]
     return mapping
 
 
@@ -220,34 +260,41 @@ def evaluate_monophyly(
         raise ValueError(f"Taxonomy output conflicts with an input: {details_tsv}")
     binary = diag_bin or ToolPaths.discover().superphylo_diag
     if binary is not None and binary.is_file():
-        cmd = [
-            str(binary),
-            "taxonomy",
-            "--tree",
-            str(nwk_path),
-            "--tax",
-            str(taxonomy_tsv),
-            "--col",
-            str(col),
-            "--min-size",
-            str(min_clade_size),
-            "--shattered-cut",
-            str(shattered_cut),
-        ]
-        if details_tsv is not None:
-            details_tsv.parent.mkdir(parents=True, exist_ok=True)
-            cmd += ["--details", str(details_tsv)]
-        if threads is not None and threads > 0:
-            cmd += ["--threads", str(threads)]
-        if replicate_trees:
-            cmd += ["--replicates"] + [str(p) for p in replicate_trees]
-        res = run_command(cmd, check=True)
-        out = parse_native_json(res.stdout)
-        out["backend"] = "cpp"
-        out["shattered_cut"] = shattered_cut
-        if details_tsv is not None:
-            out["details_tsv"] = str(details_tsv)
-        return out
+        def _run_cpp(tax_file: Path) -> Dict:
+            cmd = [
+                str(binary),
+                "taxonomy",
+                "--tree",
+                str(nwk_path),
+                "--tax",
+                str(tax_file),
+                "--col",
+                str(col),
+                "--min-size",
+                str(min_clade_size),
+                "--shattered-cut",
+                str(shattered_cut),
+            ]
+            if details_tsv is not None:
+                details_tsv.parent.mkdir(parents=True, exist_ok=True)
+                cmd += ["--details", str(details_tsv)]
+            if threads is not None and threads > 0:
+                cmd += ["--threads", str(threads)]
+            if replicate_trees:
+                cmd += ["--replicates"] + [str(p) for p in replicate_trees]
+            res = run_command(cmd, check=True)
+            out = parse_native_json(res.stdout)
+            out["backend"] = "cpp"
+            out["shattered_cut"] = shattered_cut
+            if details_tsv is not None:
+                out["details_tsv"] = str(details_tsv)
+            return out
+
+        if _needs_tsv_normalization(taxonomy_tsv):
+            with tempfile.TemporaryDirectory(prefix="sp_tax_norm_") as td:
+                norm_tsv = _write_normalized_tsv(taxonomy_tsv, Path(td) / "taxonomy.tsv")
+                return _run_cpp(norm_tsv)
+        return _run_cpp(taxonomy_tsv)
 
     has_hdr, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
     col_idx = _rank_index(str(col), rank_names)
@@ -302,11 +349,49 @@ def evaluate_taxonomy_multi_rank(
     out_dir: Optional[Path] = None,
     threads: Optional[int] = None,
     diag_bin: Optional[Path] = None,
+    quiet: bool = False,
 ) -> Dict:
-    """Evaluate 1 or all taxonomy ranks from a 2-column or multi-column TSV."""
-    _, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
+    """Evaluate 1 or all taxonomy ranks from a 2-column or multi-column TSV/CSV."""
+    has_header, rank_names = _inspect_taxonomy_columns(taxonomy_tsv)
     if not rank_names:
-        raise ValueError(f"Expected leaf IDs and at least one taxonomy rank in {taxonomy_tsv}")
+        raise ValueError(
+            f"Expected tab- or comma-separated leaf IDs and at least one taxonomy rank in {taxonomy_tsv}"
+        )
+
+    # Check leaf ID overlap upfront so silent ID mismatches (e.g. accession version '.1') never go unnoticed.
+    tree_leaves = set(build_leaf_hash_map(nwk_path)[0].keys())
+    tax_ids = set()
+    first = True
+    for parts in iter_taxonomy_rows(taxonomy_tsv):
+        if first:
+            first = False
+            if has_header:
+                continue
+        if parts and parts[0]:
+            tax_ids.add(parts[0])
+    n_tree_leaves = len(tree_leaves)
+    n_tax_rows = len(tax_ids)
+    n_matched = len(tree_leaves & tax_ids)
+    match_pct = round(100.0 * n_matched / max(1, n_tree_leaves), 2)
+    id_overlap = {
+        "n_tree_leaves": n_tree_leaves,
+        "n_tax_rows": n_tax_rows,
+        "n_matched_leaves": n_matched,
+        "match_rate": match_pct,
+    }
+    if n_matched == 0:
+        log_warning(
+            f"Taxonomy file {taxonomy_tsv.name} matched 0/{n_tree_leaves} tree leaves "
+            "(check leaf ID formatting such as accession versions like '.1', or column delimiter).",
+            quiet=quiet,
+        )
+    elif match_pct < 5.0 and n_tax_rows >= 4:
+        log_warning(
+            f"Taxonomy file {taxonomy_tsv.name} matched only {n_matched}/{n_tree_leaves} "
+            f"({match_pct:.1f}%) tree leaves; verify leaf ID consistency between FASTA/tree and taxonomy table.",
+            quiet=quiet,
+        )
+
     # Allocate names for every rank, so selecting a single column gives the same path.
     selected = None if tax_col.lower() == "all" else _rank_index(tax_col, rank_names)
     ranks_out: Dict[str, Dict] = {}
@@ -335,11 +420,13 @@ def evaluate_taxonomy_multi_rank(
         )
 
     # Preserve single-rank top-level convenience keys when only 1 rank exists
-    first = next(iter(ranks_out))
+    first_rank = next(iter(ranks_out))
     if len(ranks_out) == 1:
-        only = dict(ranks_out[first])
-        only["rank"] = first
+        only = dict(ranks_out[first_rank])
+        only["rank"] = first_rank
         only["ranks"] = ranks_out
+        only["id_overlap"] = id_overlap
         return only
-    return {"ranks": ranks_out, "shattered_cut": shattered_cut, "backend": ranks_out[first]["backend"],
-            "unavailable_metrics": ranks_out[first].get("unavailable_metrics", [])}
+    return {"ranks": ranks_out, "shattered_cut": shattered_cut, "backend": ranks_out[first_rank]["backend"],
+            "unavailable_metrics": ranks_out[first_rank].get("unavailable_metrics", []),
+            "id_overlap": id_overlap}

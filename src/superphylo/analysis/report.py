@@ -326,6 +326,11 @@ def generate_markdown_report(
                     f"best-edge F1={rt.get('outgroup_f1', 0.0)*100:.1f}%, "
                     f"core={rt.get('core_outgroup', 0)}/{rt.get('outgroup_size', 0)})"
                 )
+    elif summary.get("root_method") == "none":
+        lines.append(
+            "- **Rooting**: `none` (unrooted tree — viewers such as FigTree/iTOL display an arbitrary root "
+            "placement; re-run with `--root minvar`, `--root midpoint`, or `--outgroup` for a directed root)."
+        )
     if summary.get("qc", {}).get("n_short_fragments", 0) > 0:
         qc = summary["qc"]
         lines.append(
@@ -429,6 +434,24 @@ def generate_markdown_report(
     if tax or (placement and placement.get("ranks")):
         lines.extend(["## 2. Biological Findings: Taxonomy & Novel Clades", ""])
     if tax:
+        overlap = tax.get("id_overlap")
+        if overlap:
+            n_m = overlap.get("n_matched_leaves", 0)
+            n_t = overlap.get("n_tree_leaves", 0)
+            pct_m = overlap.get("match_rate", 0.0)
+            if n_m == 0:
+                lines.extend([
+                    f"> **Taxonomy ID warning**: 0/{n_t:,} tree leaves matched the taxonomy table. "
+                    "Verify that leaf IDs match exactly (for example, accession version suffixes like `.1`) "
+                    "and that the table is tab- or comma-separated.",
+                    "",
+                ])
+            elif pct_m < 5.0 and overlap.get("n_tax_rows", 0) >= 4:
+                lines.extend([
+                    f"> **Taxonomy ID warning**: Only {n_m:,}/{n_t:,} ({pct_m:.1f}%) tree leaves matched the taxonomy table. "
+                    "Verify leaf ID formatting between the sequences and taxonomy file.",
+                    "",
+                ])
         ranks = tax.get("ranks") or {"taxon": tax}
         lines.append("| Rank | Taxa (N≥min) | Monophyletic | Monophyly% | F1 ≥ 99% | Mean F1 | Median F1 |")
         lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")

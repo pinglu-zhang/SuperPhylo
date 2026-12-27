@@ -961,22 +961,66 @@ static int cmd_taxonomy(int argc, char **argv) {
     unordered_map<string, string> raw_map;
     string line;
     bool first_line = true;
+    char delim = '\t';
+    auto trim_ws = [](string s) -> string {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+        return s.substr(a, b - a);
+    };
+    auto split_row = [](const string &ln, char d) -> vector<string> {
+        vector<string> cols;
+        if (d == ',') {
+            string cur;
+            bool in_q = false;
+            for (size_t i = 0; i < ln.size(); ++i) {
+                char c = ln[i];
+                if (in_q) {
+                    if (c == '"') {
+                        if (i + 1 < ln.size() && ln[i + 1] == '"') { cur.push_back('"'); ++i; }
+                        else in_q = false;
+                    } else cur.push_back(c);
+                } else if (c == '"' && cur.find_first_not_of(" \t") == string::npos) {
+                    cur.clear();
+                    in_q = true;
+                } else if (c == ',') {
+                    cols.push_back(cur);
+                    cur.clear();
+                } else {
+                    cur.push_back(c);
+                }
+            }
+            cols.push_back(cur);
+        } else {
+            size_t start = 0;
+            while (true) {
+                size_t tab = ln.find(d, start);
+                if (tab == string::npos) {
+                    cols.push_back(ln.substr(start));
+                    break;
+                }
+                cols.push_back(ln.substr(start, tab - start));
+                start = tab + 1;
+            }
+        }
+        return cols;
+    };
     while (getline(tf, line)) {
         if (line.empty()) continue;
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        vector<string> cols;
-        size_t start = 0;
-        while (true) {
-            size_t tab = line.find('\t', start);
-            if (tab == string::npos) {
-                cols.push_back(line.substr(start));
-                break;
+        if (first_line) {
+            if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) {
+                line.erase(0, 3);
             }
-            cols.push_back(line.substr(start, tab - start));
-            start = tab + 1;
+            if (line.empty()) continue;
+            if (line.find('\t') == string::npos && line.find(',') != string::npos) delim = ',';
         }
+        vector<string> cols = split_row(line, delim);
         if (first_line) {
             first_line = false;
+            for (auto &c : cols) c = trim_ws(c);
             string key = cols[0];
             transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
             const bool header = key == "leaf_id" || key == "id" || key == "seq_id" || key == "taxon" ||
@@ -991,8 +1035,10 @@ static int cmd_taxonomy(int argc, char **argv) {
                 throw runtime_error("Column " + col_spec + " out of range in " + tax_path);
             if (header) continue;
         }
-        if ((int)cols.size() > col_idx && !cols[0].empty() && !cols[col_idx].empty()) {
-            raw_map[cols[0]] = cols[col_idx];
+        if ((int)cols.size() > col_idx) {
+            string id = trim_ws(cols[0]);
+            string val = trim_ws(cols[col_idx]);
+            if (!id.empty() && !val.empty()) raw_map[id] = val;
         }
     }
 
