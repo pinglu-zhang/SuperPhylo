@@ -6,7 +6,7 @@
 #
 # Build all-in-one CUDA 12 image:
 #   docker build \
-#     --build-arg RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu22.04 \
+#     --build-arg RUNTIME_IMAGE=nvidia/cuda:12.8.1-base-ubuntu22.04 \
 #     --build-arg SUPERMUSCLE_IMAGE=pingluzhang/supermuscle:1.0.0-cuda \
 #     --build-arg SUPERFASTTREE_IMAGE=pingluzhang/superfasttree:1.0.0-cuda \
 #     -t superphylo:cuda .
