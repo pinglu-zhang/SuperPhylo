@@ -44,8 +44,9 @@ Runs the end-to-end perturbation-ensemble pipeline from unaligned FASTA (`-i`) o
 | `--outgroup <ids>` | none | Comma-separated outgroup leaf ID(s) used to root output trees (implies `--root outgroup` unless `--root outgroup-tolerant` is given). |
 | `--refit` | off (`on` in `accurate`) | Fit ML branch lengths via `-nome -mllen`. For Proj20 multifurcating consensus trees, fits the pre-collapse binary MRE tree and restores the exact collapsed polytomies. |
 | `--model <name>` | `auto` | `auto` (`lg` for protein, `gtr` for nucleotide) or `lg`, `wag`, `jtt`, `gtr`, `jc` |
-| `--device` | `auto` | `auto` uses CUDA per stage when GPU hardware and CUDA builds exist; `gpu` requires CUDA; `cpu` sets `-ext NONE` and rejects `--gpus` |
-| `--gpus` | none | Unique comma-separated nonnegative device IDs. Implies GPU mode |
+| `-gpu`, `--gpu` | off | Enable CUDA GPU acceleration (automatically falls back to CPU if no compatible GPU is available) |
+| `--gpus` | none | Unique comma-separated nonnegative device IDs. Enables GPU with automatic CPU fallback if unavailable |
+| `--device` | `cpu` | Compute device mode (`cpu`, `gpu`, or `auto`; `gpu`/`auto` fall back to CPU per stage if no compatible GPU is available; `cpu` rejects `--gpu`/`--gpus`) |
 | `-t`, `--threads <int>` | `min(16, nproc // workers)` | CPU threads per worker (divided across concurrent workers when omitted) |
 | `--workers N` | `1` | Positive worker count when no GPU list is given. Threads per worker must also be positive |
 | `--no-shm` | off | Disable `/dev/shm` staging for compressed MSAs |
@@ -84,14 +85,13 @@ The plan does not read sequence contents or evaluate existing checkpoints. A mis
 
 ### `superphylo analyze`
 
-Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --tax tax.tsv -o out_ana`) or any Newick tree (`superphylo analyze tree.nwk -r reps/*.nwk -o out_ana`). Support kind is auto-detected (`ebc` vs `sh`) by default.
+Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --tax tax.tsv`), auto-build a SuperMRE consensus and diagnose a directory of replicate trees (`superphylo analyze trees/ --tax tax.tsv`), or audit any Newick tree (`superphylo analyze tree.nwk -r trees/`). Support kind is auto-detected (`ebc` vs `sh`) by default.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `[target]` | none | Positional `superphylo run` output directory (auto-loads `superphylo.nwk`, replicates & QC) or a Newick tree file |
-| `--tree <nwk>` | none | Target Newick tree file (alternative to positional `[target]`) |
+| `[target...]` | required | Positional `superphylo run` output directory, directory of replicate trees (auto-builds SuperMRE consensus), or one or more Newick tree files (`--tree <nwk>` remains accepted as a legacy alias) |
 | `--support-kind` | `auto` | Internal label type: `auto` (detects `ebc` vs `sh`), `sh`, `ebc`, `bootstrap`, or `unknown`. Only `sh` enables Gold and Red-SH. |
-| `-r`, `--replicates <nwk... \| @list>` | auto (`run` dir) | Replicate Newick trees (or `@trees.list` file, one path per line) |
+| `-r`, `--replicates <path... \| @list>` | auto (`run` dir / multi-tree) | Replicate Newick trees, a directory of trees, or `@trees.list` file (one path per line) |
 | `--tax <tsv/csv>` | none | Taxonomy TSV or CSV (UTF-8 / BOM supported; first column = `leaf_id`, remaining columns = ranks) |
 | `--tax-col` | `all` | Name such as `phylum` or 0-based index (0 is reserved for leaf IDs, 1 is the first rank) |
 | `--min-clade-size <int>` | `2` | Minimum leaves per taxon included in taxonomy scoring |
@@ -110,7 +110,7 @@ Analyze a completed `superphylo run` directory (`superphylo analyze out_dir --ta
 | `--dual-support` | off | Export optional dual `EBC/TBE` branch-labeled tree (`visualization/annotated_ebc_tbe.nwk`) |
 | `--itol-scope <mode>` | `auto` | iTOL branch scope when `--itol` is enabled: `auto` (`all` if `N<=2000`, else `mid_deep_and_red`), `all`, `mid_deep_and_red` |
 | `-t`, `--threads <int>` | auto | OpenMP threads for native C++ kernels |
-| `-o`, `--output <dir>` | none | Output directory (`report.md` at root; `visualization/` for NHX & optional overlays; `supplementary/` for TSVs & `summary.json`) |
+| `-o`, `--output <dir>` | `<run_dir>/analysis` or `<name>_analysis` | Output directory (`report.md` and optional auto-built `superphylo.nwk` at root; `visualization/` for NHX & overlays; `supplementary/` for TSVs & `summary.json`). Omitted without disk writes when `--json` is set without `-o`. |
 | `-q`, `--quiet` | off | Suppress non-JSON progress logs on `stderr` |
 | `--json` | off | Force machine-readable JSON output on `stdout` (automatic when stdout is redirected) |
 

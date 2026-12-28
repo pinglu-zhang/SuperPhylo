@@ -13,8 +13,8 @@ By default, `superphylo run` generates 25 stratified alignments with
 `supermre` (Proj20 consensus with branch lengths), and exports depth-stratified
 EBC/SH/TBE diagnostics, iTOL overlays, and offline NHX trees.
 
-- `superphylo run` — end-to-end pipeline from unaligned FASTA (`-i`, plain/`.gz`/`.zst`) or pre-built MSAs (`--msa`), with automatic GPU detection, rooting (`--root`), resumable checkpoints, and SLURM job-array sharding (`--replicate`).
-- `superphylo analyze` — analyze a completed run directory (`superphylo analyze out_dir --tax tax.tsv`) or any external Newick tree (`superphylo analyze tree.nwk -r reps/*.nwk`) with automatic EBC/SH detection, rogue-taxon attribution, multi-rank taxonomy/novel placement, benchmarking, and convergence curves.
+- `superphylo run` — end-to-end pipeline from unaligned FASTA (`-i`, plain/`.gz`/`.zst`) or pre-built MSAs (`--msa`), with CPU-by-default execution, optional `--gpu` acceleration with CPU fallback, rooting (`--root`), resumable checkpoints, and SLURM job-array sharding (`--replicate`).
+- `superphylo analyze` — one-line diagnostics on a completed run directory (`superphylo analyze demo_out --tax tax.tsv`), a folder of trees (auto-builds a SuperMRE consensus tree and diagnoses it in one step: `superphylo analyze trees/ --tax tax.tsv`), or any Newick tree (`superphylo analyze tree.nwk -r trees/`), with automatic output naming, EBC/SH detection, rogue-taxon attribution, and multi-rank taxonomy/novel placement.
 - `superphylo check` — verifies tool discovery, versions, CPU quota, and NVIDIA GPU readiness.
 
 The Python 3.9+ CLI uses only the standard library. The native C++17+OpenMP commands `supermre` and `superphylo-diag` also run standalone. Reading `.zst` files requires the `zstd` CLI.
@@ -61,7 +61,7 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0 \
 
 ### 2. Run a Minimal Example
 
-A small 20-sequence example FASTA is bundled at [`examples/toy_20seq/seqs.fa`](examples/toy_20seq/seqs.fa) (~1 second):
+A small 20-sequence dataset (`seqs.fa`, `taxonomy.tsv`, and six pre-built replicate trees) is bundled in [`examples/toy_20seq/`](examples/toy_20seq/README.md) (~1 second):
 
 ```bash
 # If you installed via Conda/Docker without cloning the repo, download the example file first:
@@ -75,6 +75,14 @@ superphylo run -i seqs.fa -o demo_out -k 5 -t 4
 
 cat demo_out/superphylo.nwk
 cat demo_out/report.md
+```
+
+Already have replicate trees (no external alignment/tree engines required)? Pass the tree directory directly to `superphylo analyze` — it builds the SuperMRE consensus tree and full diagnostic report automatically:
+
+```bash
+# Inside a cloned repo: builds SuperMRE consensus + EBC/TBE/taxonomy report in ./trees_analysis/
+superphylo analyze examples/toy_20seq/trees/ --tax examples/toy_20seq/taxonomy.tsv
+cat trees_analysis/report.md
 ```
 
 Using Docker instead of Conda:
@@ -109,28 +117,7 @@ pip install -e .
 superphylo check
 ```
 
-### 4. Bundled 20-Taxon Example (Repository Checkout, No External Engines Required)
-
-The bundled [20-taxon example](examples/toy_20seq/README.md) includes six replicate trees so you can test `supermre` and `superphylo analyze` immediately:
-
-```bash
-# Build SuperMRE (Proj20) consensus with median branch lengths + per-edge table
-./bin/supermre --edge-table /tmp/toy_edges.tsv -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
-
-# Run diagnostics, rogue-taxon detection, multi-rank taxonomy, benchmark, convergence, iTOL & NHX export
-superphylo analyze \
-  --tree examples/toy_20seq/trees/rep_0.nwk \
-  --replicates examples/toy_20seq/trees/rep_*.nwk \
-  --tax examples/toy_20seq/taxonomy.tsv \
-  --truth examples/toy_20seq/truth.nwk \
-  --convergence \
-  -o /tmp/toy_demo_out
-
-cat /tmp/toy_demo_out/report.md
-cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
-```
-
-### 5. Common Workflows
+### 4. Common Workflows
 
 ```bash
 # Preview the execution plan without writing files or launching tools
@@ -143,8 +130,14 @@ superphylo run -i seqs.fa -o out_dir
 superphylo run -i seqs.fa -o out_dir --gpu
 superphylo run -i seqs.fa -o refit_dir --preset accurate --root minvar --tax taxonomy.tsv --gpus 0,1
 
-# Add taxonomy or convergence analysis to a completed run directory (auto-loads tree, replicates & QC)
-superphylo analyze out_dir --tax taxonomy.tsv --convergence -o out_analysis
+# Add taxonomy or convergence analysis to a completed run directory (writes to out_dir/analysis/ by default)
+superphylo analyze out_dir --tax taxonomy.tsv
+
+# Build a SuperMRE consensus and diagnose an external folder of replicate trees in one command
+superphylo analyze trees/ --tax taxonomy.tsv
+
+# Audit a specific Newick tree against a replicate folder (auto-detects EBC vs SH supports)
+superphylo analyze tree.nwk -r trees/ --tax taxonomy.tsv
 
 # Deduplicate identical sequences during alignment/tree search, then restore them as zero-length tips
 superphylo run -i seqs.fa -o dedup_dir --dedup --restore-duplicates --compact-work --gpus 0,1
@@ -157,11 +150,10 @@ superphylo run -i seqs.fa -o shared_out --replicate "$SLURM_ARRAY_TASK_ID" --gpu
 superphylo run -i seqs.fa -o shared_out --compact-work
 
 # Standalone SuperMRE consensus (supports -o, @trees.list, --binary-out, and --strict-binary)
-./bin/supermre -o consensus.nwk trees/*.nwk
-
-# Standalone analysis on any Newick tree (auto-detects EBC vs SH supports)
-superphylo analyze consensus.nwk -r trees/*.nwk --tax taxonomy.tsv -o analysis_out
+supermre -o consensus.nwk trees/*.nwk
 ```
+
+For benchmarking against a reference tree (`--truth`), replicate convergence curves (`--convergence`), and standalone `supermre --edge-table` usage, see the [20-taxon walkthrough](examples/toy_20seq/README.md).
 
 ### Key Outputs of `superphylo run`
 

@@ -225,7 +225,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 for quiet in (True, False):
                     out, err = io.StringIO(), io.StringIO()
                     with redirect_stdout(out), redirect_stderr(err):
-                        code = cli_main(["analyze", "--tree", str(target)] + (["-q"] if quiet else []))
+                        code = cli_main(["analyze", "--tree", str(target), "--json"] + (["-q"] if quiet else []))
                     self.assertEqual(code, 0, err.getvalue())
                     self.assertIn("topology", json.loads(out.getvalue()))
                     self.assertEqual(json.loads(out.getvalue())["support_kind"], "sh")
@@ -233,6 +233,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 with redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(cli_main(["analyze", "--tree", str(root / "missing"), "-q"]), 1)
                     self.assertIn("superphylo: error:", err.getvalue())
+                self.assertFalse(Path("missing_analysis").exists())
                 with patch("superphylo.cli._dispatch", side_effect=KeyboardInterrupt), redirect_stderr(io.StringIO()):
                     self.assertEqual(cli_main(["check"]), 130)
 
@@ -1770,15 +1771,56 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 self.assertIn("T20", (ana_from_dir / "supplementary" / "rogue_taxa.tsv").read_text(encoding="utf-8"))
                 self.assertIn("QC Flag", (ana_from_dir / "report.md").read_text(encoding="utf-8"))
 
-                # Positional tree + -r auto-detects SH on rep_0.nwk without --support-kind
+                # Positional tree + -r auto-detects SH on rep_0.nwk without --support-kind (and -r accepts a directory)
                 ana_pos = root / "ana_pos"
                 self.assertEqual(cli_main([
-                    "analyze", str(reps[0]), "-r", *[str(p) for p in reps],
+                    "analyze", str(reps[0]), "-r", str(toy_dir / "trees"),
                     "-o", str(ana_pos), "-q",
                 ]), 0)
                 sp = json.loads((ana_pos / "supplementary" / "summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(sp["support_kind"], "sh")
                 self.assertGreater(sp["diagnostics"]["tiers"]["deep"]["red_sh"], 0)
+
+                # Default -o Option A: run directory without -o writes to <run_dir>/analysis/
+                (mock_run / "report.md").write_text("original report", encoding="utf-8")
+                self.assertEqual(cli_main([
+                    "analyze", str(mock_run), "--tax", str(toy_dir / "taxonomy.tsv"), "-q",
+                ]), 0)
+                self.assertTrue((mock_run / "analysis" / "report.md").is_file())
+                self.assertEqual((mock_run / "report.md").read_text(encoding="utf-8"), "original report")
+
+                # Directory of trees passed directly to analyze -> auto-builds SuperMRE consensus + diagnostics
+                ana_trees = root / "ana_trees_dir"
+                self.assertEqual(cli_main([
+                    "analyze", str(toy_dir / "trees"),
+                    "--tax", str(toy_dir / "taxonomy.tsv"),
+                    "-o", str(ana_trees), "-q",
+                ]), 0)
+                self.assertTrue((ana_trees / "superphylo.nwk").is_file())
+                self.assertTrue((ana_trees / "report.md").is_file())
+                self.assertTrue((ana_trees / "visualization" / "annotated.nhx").is_file())
+                sd = json.loads((ana_trees / "supplementary" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sd["support_kind"], "ebc")
+                self.assertEqual(sd["supermre"]["n_trees"], 6)
+                self.assertEqual(sd["diagnostics"]["n_replicates"], 6)
+
+                # Re-analyzing the auto-consensus directory chains seamlessly via saved tree_files
+                self.assertEqual(cli_main(["analyze", str(ana_trees), "-q"]), 0)
+                self.assertTrue((ana_trees / "analysis" / "report.md").is_file())
+                sd2 = json.loads((ana_trees / "analysis" / "supplementary" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sd2["diagnostics"]["n_replicates"], 6)
+
+                # Multiple positional tree files -> auto-builds SuperMRE consensus
+                ana_multi = root / "ana_multi"
+                self.assertEqual(cli_main([
+                    "analyze", *[str(p) for p in reps[:4]],
+                    "-o", str(ana_multi), "-q",
+                ]), 0)
+                self.assertTrue((ana_multi / "superphylo.nwk").is_file())
+                self.assertEqual(
+                    json.loads((ana_multi / "supplementary" / "summary.json").read_text(encoding="utf-8"))["supermre"]["n_trees"],
+                    4,
+                )
 
     def test_p0_p1_taxonomy_bom_csv_overlap_nonfasta_msa_sanitize_and_tty_summary(self) -> None:
         tools = ToolPaths.discover()

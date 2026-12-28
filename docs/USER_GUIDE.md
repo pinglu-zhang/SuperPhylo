@@ -45,8 +45,11 @@ When replicate trees include branch lengths, `supermre` writes median replicate 
 The engine log is saved in `work/logs/refit.log`. SuperPhylo requires identical leaf sets, zero normalized RF distance and a matched EBC support for every surviving internal edge before using the refitted tree.
 
 ```bash
-# Default balanced run (K=25, auto protein/DNA detection, auto CPU/GPU)
+# Default balanced run (K=25, auto protein/DNA detection, CPU by default)
 superphylo run -i seqs.fa -o out_dir
+
+# Enable GPU acceleration (automatically falls back to CPU if no compatible GPU is available)
+superphylo run -i seqs.fa -o out_dir --gpu
 
 # Request a binary consensus, refit and taxonomy
 superphylo run -i seqs.fa -o out_dir --preset accurate --strict-binary --tax taxonomy.tsv
@@ -97,13 +100,13 @@ Default thread allocation respects Linux cgroups (`sched_getaffinity`) and `SLUR
 ### Single-GPU or CPU-Only Execution
 
 ```bash
-# Force single GPU (device 0)
-superphylo run -i seqs.fa -o out_dir --device gpu --gpus 0 -t 16
+# Enable GPU acceleration (falls back to CPU if no compatible GPU is available)
+superphylo run -i seqs.fa -o out_dir --gpu -t 16
 
-# CPU-only mode with 4 concurrent replicate workers × 16 threads each (64 threads total)
-superphylo run -i seqs.fa -o out_dir --device cpu --workers 4 -t 16
+# CPU-only mode (default) with 4 concurrent replicate workers × 16 threads each (64 threads total)
+superphylo run -i seqs.fa -o out_dir --workers 4 -t 16
 ```
-`--device cpu` rejects `--gpus` and sets `-ext NONE` on the tree engine. `--device gpu` or a GPU list requires CUDA builds. In automatic mode (`--device auto`) without a GPU list, SuperPhylo detects visible NVIDIA GPUs and enables CUDA for each stage whose executable supports CUDA (`SuperMUSCLE` and `SuperFastTree`), falling back to CPU per stage otherwise.
+`superphylo run` executes on **CPU by default** (`--device cpu`, passing CPU SIMD `-ext AUTO` to `SuperFastTree` and CPU mode to `SuperMUSCLE`). Pass `--gpu`, `-gpu`, `--gpus 0,1`, or `--device gpu`/`auto` to request CUDA GPU acceleration; when no compatible NVIDIA GPU or CUDA-enabled binary is available on the host, SuperPhylo warns and automatically falls back to CPU per stage instead of aborting. `--device cpu` cannot be combined with `--gpu` or `--gpus`.
 
 `work/run_config.json` records `requested_device`, `effective_device`, `msa_device`, `tree_device`, `effective_workers`, `threads` and `worker_threads_total`. When `-t/--threads` is omitted, SuperPhylo divides available cores across concurrent workers (`min(16, nproc // workers)`) to avoid oversubscription. OpenMP may cap actual thread counts. Threads and workers must be positive.
 
@@ -194,22 +197,28 @@ In `supplementary/summary.json`, the top-level `support_kind` is `ebc` for the S
 
 ## 8. Output from `superphylo analyze`
 
-With `-o analysis_out` the target stays at its input path. Without `-o` the summary goes to stdout.
+`superphylo analyze` accepts three input forms with automatic output directory selection:
+- **Completed run directory** (`superphylo analyze out_dir --tax tax.tsv`): auto-loads `superphylo.nwk`, replicates, ID map, and QC stats, writing by default to `out_dir/analysis/` (preserving `out_dir/report.md`).
+- **Directory of trees or multiple tree files** (`superphylo analyze trees/ --tax tax.tsv`): automatically builds a SuperMRE consensus tree (`superphylo.nwk`) and runs full EBC/TBE diagnostics, writing by default to `./<dir_name>_analysis/` (or `./superphylo_analysis/`).
+- **Single Newick tree** (`superphylo analyze tree.nwk -r trees/`): audits the tree (auto-detecting EBC vs SH supports; `-r` accepts files, directories, or `@list.txt`), writing by default to `./<stem>_analysis/`.
+
+Pass `-o <dir>` to override the output directory, or pass `--json` without `-o` to print machine-readable JSON to stdout without writing files.
 
 ```text
-analysis_out/
+<analysis_out>/
+├── superphylo.nwk                     # [when given a tree directory or multiple tree files] Auto-built SuperMRE consensus
 ├── report.md                          # PRIMARY diagnostic report
 ├── visualization/
-│   ├── annotated.nhx                  # Default offline NHX tree (with --replicates)
+│   ├── annotated.nhx                  # Default offline NHX tree (with replicates)
 │   ├── annotated_ebc_tbe.nwk          # [optional: --dual-support]
 │   └── itol/                          # [optional: --itol]
 └── supplementary/
     ├── summary.json
-    ├── edges.tsv                      # Per-edge diagnostic table (with --replicates)
+    ├── edges.tsv                      # Per-edge diagnostic table (with replicates)
     ├── rogue_taxa.tsv                 # [non-empty only]
     ├── red_flags.tsv                  # [non-empty only]
     ├── taxonomy/                      # [with --tax]
-    └── convergence.tsv                # [with --replicates --convergence]
+    └── convergence.tsv                # [with --convergence]
 ```
 
 Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is the first rank. `--tax-col all` selects every rank. With no header, two columns give rank `taxon` and wider tables use `rank_1`, `rank_2` and so on.

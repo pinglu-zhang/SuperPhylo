@@ -25,7 +25,7 @@ from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
 from .analysis.topology import build_leaf_hash_map, inspect_tree
 from .config import PRESETS, RunConfig, ToolPaths, available_cpu_count, available_gpu_ids, parse_gpu_ids
-from .consensus import restore_leaf_ids
+from .consensus import build_consensus, restore_leaf_ids
 from .pipeline import RUN_STAGES, run_pipeline
 from .qc import compute_fasta_seq_stats, load_seq_stats_tsv
 from .runner import log_progress, log_warning, read_json, write_json_atomic
@@ -39,18 +39,32 @@ _CONSENSUS_FILENAMES = frozenset({
 })
 
 
+_TREE_EXTENSIONS = (".nwk", ".newick", ".tree", ".tre")
+
+
 def _expand_tree_args(raw: List[str]) -> List[Path]:
-    """Expand positional Newick paths, supporting `@list.txt` files (one path per line)."""
+    """Expand positional or -r tree paths, supporting directories and `@list.txt` files."""
     paths: List[Path] = []
     for item in raw:
-        if item.startswith("@"):
-            list_file = Path(item[1:])
+        item_s = str(item)
+        if item_s.startswith("@"):
+            list_file = Path(item_s[1:])
             for line in list_file.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
                 if s and not s.startswith("#"):
                     paths.append(Path(s))
         else:
-            paths.append(Path(item))
+            p = Path(item_s)
+            if p.is_dir():
+                found = sorted(
+                    child for child in p.iterdir()
+                    if child.is_file() and child.suffix.lower() in _TREE_EXTENSIONS
+                )
+                if not found:
+                    raise ValueError(f"No Newick tree files (*.nwk/*.tre/*.tree) found in directory: {p}")
+                paths.extend(found)
+            else:
+                paths.append(p)
     return paths
 
 
@@ -245,23 +259,23 @@ def build_parser() -> argparse.ArgumentParser:
     # 2. analyze
     p_ana = sub.add_parser(
         "analyze",
-        help="Analyze a completed run directory or any Newick tree",
+        help="Analyze a run directory, tree directory, or Newick tree(s)",
     )
     g_ana_core = p_ana.add_argument_group("Core options")
     g_ana_core.add_argument(
         "target",
-        nargs="?",
+        nargs="*",
         type=Path,
-        default=None,
-        help="Existing `superphylo run` output directory OR a Newick tree file (shorthand for --tree)",
+        default=[],
+        help="Completed `superphylo run` directory, directory of trees, or Newick tree file(s)",
     )
-    g_ana_core.add_argument("--tree", type=Path, default=None, help="Target Newick tree file (optional if positional target is given)")
-    g_ana_core.add_argument("-r", "--replicates", nargs="+", default=None,
-                            help="Replicate trees (or @trees.list; auto-loaded when target is a run directory)")
+    g_ana_core.add_argument("--tree", type=Path, default=None, help=argparse.SUPPRESS)
     g_ana_core.add_argument("--tax", type=Path, default=None,
-                            help="Taxonomy TSV/CSV for monophyly/F1, shattered-clade anatomy & novel placement")
+                            help="Taxonomy TSV/CSV for monophyly/Clade F1, shattered-clade anatomy & novel placement")
+    g_ana_core.add_argument("-r", "--replicates", nargs="+", default=None,
+                            help="Replicate trees or directory (auto-loaded for run directories or multi-tree inputs)")
     g_ana_core.add_argument("-o", "--output", type=Path, default=None,
-                            help="Output directory for report.md, visualization/ & supplementary/")
+                            help="Output directory (default: <run_dir>/analysis or <name>_analysis; omitted with --json)")
 
     g_ana_opt = p_ana.add_argument_group("Optional diagnostics & exports")
     g_ana_opt.add_argument("--truth", type=Path, default=None, help="Reference truth Newick for stratified RF accuracy")
@@ -423,7 +437,12 @@ def _format_completion_summary(command: str, payload: Dict, *, out_dir: Optional
 
     lines: List[str] = [f"SuperPhylo {command} complete"]
     if payload.get("output_tree"):
-        n_leaves = payload.get("output_tree_leaves") or (payload.get("topology") or {}).get("n_leaves")
+        n_leaves = (
+            payload.get("output_tree_leaves")
+            or (payload.get("supermre") or {}).get("n_leaves")
+            or (payload.get("diagnostics") or {}).get("n_leaves")
+            or (payload.get("topology") or {}).get("n_leaves")
+        )
         rt = payload.get("rooting") or {}
         if rt.get("rooted"):
             root_note = f"rooted: {rt.get('method', 'outgroup')}"
@@ -437,7 +456,7 @@ def _format_completion_summary(command: str, payload: Dict, *, out_dir: Optional
         if root_note:
             meta_parts.append(root_note)
         meta_s = f" ({', '.join(meta_parts)})" if meta_parts else ""
-        lbl = "Primary tree" if command == "run" else "Target tree"
+        lbl = "Primary tree" if (command == "run" or payload.get("supermre")) else "Target tree"
         lines.append(f"  {lbl:<14}: {payload['output_tree']}{meta_s}")
     if payload.get("report_md"):
         lines.append(f"  {'Report':<14}: {payload['report_md']}")
@@ -505,11 +524,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         return int(args.strict and (not info["ready_end_to_end"] or bool(info["errors"])))
 
     if args.command == "analyze":
-        if args.target is not None and args.tree is not None:
-            raise ValueError("Provide either positional target or --tree, not both")
-        raw_target: Optional[Path] = args.target if args.target is not None else args.tree
-        if raw_target is None:
-            raise ValueError("`superphylo analyze` requires a tree file or a completed `superphylo run` directory")
+        raw_targets: List[Path] = list(args.target or [])
+        if raw_targets and args.tree is not None:
+            raise ValueError("Provide either positional target(s) or --tree, not both")
+        if not raw_targets and args.tree is None:
+            raise ValueError("`superphylo analyze` requires a run directory, a directory of trees, or Newick tree file(s)")
         if not 0 <= args.mid_frac < args.deep_frac <= 1:
             raise ValueError("Require 0 <= --mid-frac < --deep-frac <= 1")
         if (args.mid_cut is not None or args.deep_cut is not None) and not (
@@ -528,67 +547,146 @@ def _dispatch(args: argparse.Namespace) -> int:
         def progress(message):
             log_progress(f"[analyze] {message}", quiet=args.quiet)
 
-        # Resolve target: either a completed `superphylo run` output directory or a single Newick tree
+        # Resolve input mode:
+        # 1) Completed `superphylo run` directory (contains superphylo.nwk)
+        # 2) Directory of replicate trees or multiple positional tree files (auto-build SuperMRE consensus)
+        # 3) Single Newick tree file
         run_dir: Optional[Path] = None
-        target_tree: Path = raw_target
+        target_tree: Optional[Path] = None
         id_map_tsv: Optional[Path] = None
         seq_stats: Optional[Dict[str, Dict]] = None
         auto_reps: Optional[List[Path]] = None
+        auto_consensus_inputs: Optional[List[Path]] = None
+        default_out_dir: Path
 
-        if raw_target.is_dir():
-            run_dir = raw_target
-            cons_cand = run_dir / "superphylo.nwk"
-            if not cons_cand.is_file():
-                raise ValueError(f"No superphylo.nwk found in run directory: {run_dir}")
-            target_tree = cons_cand
-            if args.replicates is None:
-                prev_sum = (
-                    read_json(run_dir / "supplementary" / "summary.json")
-                    or read_json(run_dir / "summary.json")
+        if args.tree is not None:
+            target_tree = args.tree
+            default_out_dir = Path(f"{args.tree.stem}_analysis")
+        elif len(raw_targets) == 1 and raw_targets[0].is_dir():
+            cand_dir = raw_targets[0]
+            cons_cand = cand_dir / "superphylo.nwk"
+            if cons_cand.is_file():
+                run_dir = cand_dir
+                target_tree = cons_cand
+                default_out_dir = run_dir / "analysis"
+                if args.replicates is None:
+                    prev_sum = (
+                        read_json(run_dir / "supplementary" / "summary.json")
+                        or read_json(run_dir / "summary.json")
+                    )
+                    tfiles = [Path(p) for p in (prev_sum.get("tree_files") or []) if Path(p).is_file()]
+                    if not tfiles:
+                        tfiles = sorted((run_dir / "work" / "trees").glob("*.nwk"))
+                    if tfiles:
+                        auto_reps = tfiles
+                id_cand = run_dir / "work" / "qc" / "id_map.tsv"
+                if id_cand.is_file():
+                    id_map_tsv = id_cand
+                stats_cand = run_dir / "work" / "qc" / "seq_stats.tsv"
+                if stats_cand.is_file() and args.fasta is None:
+                    seq_stats = load_seq_stats_tsv(stats_cand) or None
+            else:
+                dir_trees = _expand_tree_args([str(cand_dir)])
+                dir_label = cand_dir.resolve().name or "superphylo"
+                default_out_dir = Path(f"{dir_label}_analysis")
+                if len(dir_trees) == 1:
+                    target_tree = dir_trees[0]
+                else:
+                    if args.replicates is not None:
+                        raise ValueError("Cannot combine a directory of multiple trees with -r/--replicates")
+                    auto_consensus_inputs = dir_trees
+        else:
+            expanded = _expand_tree_args([str(p) for p in raw_targets])
+            if len(expanded) == 1:
+                target_tree = expanded[0]
+                default_out_dir = Path(f"{expanded[0].stem}_analysis")
+            else:
+                if args.replicates is not None:
+                    raise ValueError("Cannot combine multiple positional tree files with -r/--replicates")
+                auto_consensus_inputs = expanded
+                default_out_dir = Path("superphylo_analysis")
+
+        # Validate input paths before creating any output directory
+        explicit_reps: Optional[List[Path]] = None
+        if args.replicates is not None:
+            explicit_reps = _expand_tree_args(args.replicates)
+            for rp in explicit_reps:
+                if not rp.is_file():
+                    raise FileNotFoundError(f"Replicate tree file not found: {rp}")
+        if auto_consensus_inputs is not None:
+            for tp in auto_consensus_inputs:
+                if not tp.is_file():
+                    raise FileNotFoundError(f"Tree file not found: {tp}")
+            if tools.supermre is None:
+                raise FileNotFoundError(
+                    "supermre binary is required to build a consensus from multiple trees (run `superphylo check`)"
                 )
-                tfiles = [Path(p) for p in (prev_sum.get("tree_files") or []) if Path(p).is_file()]
-                if not tfiles:
-                    tfiles = sorted((run_dir / "work" / "trees").glob("*.nwk"))
-                if tfiles:
-                    auto_reps = tfiles
-            id_cand = run_dir / "work" / "qc" / "id_map.tsv"
-            if id_cand.is_file():
-                id_map_tsv = id_cand
-            stats_cand = run_dir / "work" / "qc" / "seq_stats.tsv"
-            if stats_cand.is_file() and args.fasta is None:
-                seq_stats = load_seq_stats_tsv(stats_cand) or None
+        elif target_tree is None or not target_tree.is_file():
+            raise FileNotFoundError(f"Tree file not found: {target_tree}")
+        for label, opt_path in (("--tax", args.tax), ("--truth", args.truth), ("--fasta", args.fasta)):
+            if opt_path is not None and not opt_path.is_file():
+                raise FileNotFoundError(f"{label} file not found: {opt_path}")
 
         out_dir: Optional[Path] = args.output
+        if out_dir is None and not args.json:
+            out_dir = default_out_dir
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
 
-        progress(f"Reading {target_tree}")
         viz_dir = (out_dir / "visualization") if out_dir is not None else None
         supp_dir = (out_dir / "supplementary") if out_dir is not None else None
         do_itol = bool(args.itol and not args.no_itol)
 
-        eff_support_kind = args.support_kind
-        if eff_support_kind == "auto":
-            eff_support_kind = "ebc" if (run_dir is not None or target_tree.name.lower() in _CONSENSUS_FILENAMES) else "sh"
-
-        result: Dict = {"output_tree": str(target_tree), "support_kind": eff_support_kind}
+        result: Dict = {}
         rep_paths: Optional[List[Path]] = None
 
         with tempfile.TemporaryDirectory(prefix="sp_ana_stage_") as tmp_td:
             tmp_root = Path(tmp_td)
-            if args.replicates is not None:
-                rep_paths = _expand_tree_args(args.replicates)
-            elif auto_reps is not None:
-                if id_map_tsv is not None:
-                    restored_dir = tmp_root / "reps_restored"
-                    restored_dir.mkdir(parents=True, exist_ok=True)
-                    rep_paths = []
-                    for idx, rp in enumerate(auto_reps):
-                        dst = restored_dir / f"{idx:03d}_{rp.name}"
-                        restore_leaf_ids(rp, id_map_tsv, dst)
-                        rep_paths.append(dst)
-                else:
-                    rep_paths = auto_reps
+            if auto_consensus_inputs is not None:
+                progress(f"Building SuperMRE consensus from {len(auto_consensus_inputs)} trees")
+                cons_dest = (out_dir / "superphylo.nwk") if out_dir is not None else (tmp_root / "superphylo.nwk")
+                mre_stats = tmp_root / "supermre_stats.json"
+                build_consensus(
+                    auto_consensus_inputs,
+                    cons_dest,
+                    supermre_bin=tools.supermre,
+                    threads=args.threads or 1,
+                    stats_json=mre_stats,
+                )
+                target_tree = cons_dest
+                rep_paths = auto_consensus_inputs
+                result["tree_files"] = [str(p.resolve()) for p in auto_consensus_inputs]
+                if mre_stats.is_file():
+                    result["supermre"] = read_json(mre_stats)
+            else:
+                assert target_tree is not None
+                progress(f"Reading {target_tree}")
+                if explicit_reps is not None:
+                    rep_paths = explicit_reps
+                elif auto_reps is not None:
+                    if id_map_tsv is not None:
+                        restored_dir = tmp_root / "reps_restored"
+                        restored_dir.mkdir(parents=True, exist_ok=True)
+                        rep_paths = []
+                        for idx, rp in enumerate(auto_reps):
+                            dst = restored_dir / f"{idx:03d}_{rp.name}"
+                            restore_leaf_ids(rp, id_map_tsv, dst)
+                            rep_paths.append(dst)
+                    else:
+                        rep_paths = auto_reps
+
+            assert target_tree is not None
+            eff_support_kind = args.support_kind
+            if eff_support_kind == "auto":
+                is_cons = (
+                    run_dir is not None
+                    or auto_consensus_inputs is not None
+                    or target_tree.name.lower() in _CONSENSUS_FILENAMES
+                )
+                eff_support_kind = "ebc" if is_cons else "sh"
+
+            result["output_tree"] = str(target_tree)
+            result["support_kind"] = eff_support_kind
 
             diag_stage = (tmp_root / "diag") if rep_paths is not None else None
 

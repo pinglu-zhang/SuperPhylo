@@ -1,7 +1,7 @@
 # A 20-taxon example for consensus and diagnostics
 
-Use the six supplied replicate trees to run `supermre` and `superphylo analyze`.
-The example uses the SuperPhylo CLI and native commands. No alignment or tree search is needed.
+Use the six supplied replicate trees to run `superphylo analyze` and `supermre` immediately.
+No external alignment or tree-inference engine is required.
 
 ## What Is Inside
 
@@ -10,25 +10,36 @@ The example uses the SuperPhylo CLI and native commands. No alignment or tree se
 - `truth.nwk`: Reference ground-truth tree
 - `trees/rep_0.nwk` .. `trees/rep_5.nwk`: 6 replicate ML trees with SH-like local supports, including an intentional rogue taxon (`T20`) and a deep split with high SH and low EBC (`RED_SH`) in `rep_0.nwk`
 
-## Run the Demo
+## Quick Start (One Command)
 
-From the repository root (after `make && pip install -e .`):
+From the repository root (after `make && pip install -e .`, or with Conda installed):
 
 ```bash
-# 1. Build a SuperMRE (Proj20) consensus tree + per-edge table
-./bin/supermre --edge-table /tmp/toy_edges.tsv -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
+# Auto-build the SuperMRE consensus tree and run full EBC/TBE/taxonomy diagnostics
+# Writes results to ./trees_analysis/ by default
+superphylo analyze examples/toy_20seq/trees/ --tax examples/toy_20seq/taxonomy.tsv
 
-# 2. Run full depth-stratified diagnostics, Perturbation-TBE rogue detection,
-#    multi-rank taxonomy anatomy, benchmark scoring, convergence curve, iTOL export & report.md
-superphylo analyze \
-  --tree examples/toy_20seq/trees/rep_0.nwk \
-  --replicates examples/toy_20seq/trees/rep_*.nwk \
+cat trees_analysis/report.md
+cat trees_analysis/supplementary/rogue_taxa.tsv
+```
+
+## Advanced: Single-Tree Audit, Benchmark & Standalone `supermre`
+
+Audit a specific replicate tree (`rep_0.nwk`) for false-confidence `RED_SH` splits, score against `truth.nwk`, and compute a replicate convergence curve:
+
+```bash
+superphylo analyze examples/toy_20seq/trees/rep_0.nwk \
+  -r examples/toy_20seq/trees/ \
   --tax examples/toy_20seq/taxonomy.tsv \
   --truth examples/toy_20seq/truth.nwk \
   --convergence \
   -o /tmp/toy_demo_out
 
-# 3. Inspect the generated Markdown report and top rogue taxa
 cat /tmp/toy_demo_out/report.md
-cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
+```
+
+Run the standalone native `supermre` consensus engine directly:
+
+```bash
+./bin/supermre --edge-table /tmp/toy_edges.tsv -o /tmp/toy_cons.nwk examples/toy_20seq/trees/rep_*.nwk
 ```
