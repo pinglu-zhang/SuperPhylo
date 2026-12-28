@@ -1,0 +1,68 @@
+package:
+  name: superfasttree
+  version: "1.0.0"
+
+source:
+  path: ../../../../../superFastTree
+
+build:
+  number: 200
+  string: linux_200
+  script:
+    - |
+      set -euxo pipefail
+      export CUDAHOSTCXX="$CXX"
+      CUDA_ROOT="$BUILD_PREFIX/targets/x86_64-linux"
+      test -f "$CUDA_ROOT/lib/libcudart_static.a"
+      cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$CC" \
+        -DCMAKE_CXX_COMPILER="$CXX" \
+        -DCMAKE_CUDA_COMPILER="$BUILD_PREFIX/bin/nvcc" \
+        -DCMAKE_CUDA_HOST_COMPILER="$CXX" \
+        -DCUDAToolkit_ROOT="$CUDA_ROOT" \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DPORTABLE=ON \
+        -DUSE_CUDA=ON \
+        -DCUDA_ARCH="70;75;80;86;89;90;100;120" \
+        -DBUILD_TESTING=OFF
+      cmake --build build -j"$(nproc)"
+      cmake --install build
+      ldd "$PREFIX/bin/superfasttree"
+      if ldd "$PREFIX/bin/superfasttree" | grep -qiE 'libcudart|libcuda'; then
+        echo "ERROR: dynamic CUDA library linked in superfasttree!" >&2
+        exit 1
+      fi
+      READELF=$(command -v x86_64-conda-linux-gnu-readelf || command -v readelf)
+      bad=$("$READELF" -V "$PREFIX/bin/superfasttree" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 17)' || true)
+      if [ -n "$bad" ]; then
+        echo "ERROR: GLIBC > 2.17 symbols found: $bad" >&2
+        exit 1
+      fi
+
+requirements:
+  build:
+    - sysroot_linux-64 2.17.*
+    - gcc_linux-64 12.*
+    - gxx_linux-64 12.*
+    - cuda-nvcc 12.8.*
+    - cuda-cudart-dev 12.8.*
+    - cuda-cudart-static 12.8.*
+    - cuda-cccl_linux-64 12.8.*
+    - cmake >=3.20,<4
+    - make
+  host:
+    - _openmp_mutex
+  run:
+    - __glibc >=2.17
+    - _openmp_mutex
+
+tests:
+  - script:
+      - superfasttree --version | grep -i CUDA
+      - superfasttree --help | grep -E -- "-gpu\b"
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperFastTree
+  license: GPL-3.0-only
+  summary: Approximately maximum-likelihood phylogenetic tree inference with Gamma4 refinement (unified x86-64 / glibc>=2.17 CPU + optional CUDA 12)

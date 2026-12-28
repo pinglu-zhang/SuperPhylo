@@ -82,7 +82,7 @@ if [[ $mode == gpu ]]; then
         "$work/mcpu/supermuscle" "$SUPERPHYLO_SUPERMUSCLE" align \
         "$muscle/test_data/fa/BB11005" --threads 2 --require-device-work
     tree_options=(-DUSE_CUDA=ON -DCUDA_ARCH="$arch")
-    device=(--device gpu)
+    device=(--gpu)
 fi
 
 cmake -S "$tree" -B "$work/sft" -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON "${tree_options[@]}"
@@ -94,6 +94,9 @@ if [[ $mode == cpu ]]; then
     export SUPERPHYLO_SUPERMUSCLE="$work/prefix/bin/supermuscle"
 fi
 python3 "$tree/tests/check_release_cli.py" "$SUPERPHYLO_SUPERFASTTREE"
+if [[ $mode == gpu ]]; then
+    python3 "$tree/tests/check_cuda_e2e.py" "$SUPERPHYLO_SUPERFASTTREE" --require-gpu
+fi
 "$cli" check --strict | tee "$work/check.json"
 python3 - "$work/check.json" "$mode" <<'PY'
 import json
@@ -102,7 +105,11 @@ from pathlib import Path
 info = json.loads(Path(sys.argv[1]).read_text())
 assert info["ready_" + sys.argv[2]], info
 PY
-PYTHONPATH="$phy/src" python3 -m unittest discover -s "$phy/tests" -v
+if [[ $mode == gpu ]]; then
+    SUPERPHYLO_REQUIRE_GPU=1 PYTHONPATH="$phy/src" python3 -m unittest discover -s "$phy/tests" -v
+else
+    PYTHONPATH="$phy/src" python3 -m unittest discover -s "$phy/tests" -v
+fi
 
 toy="$phy/examples/toy_20seq"
 "$cli" run --dry-run -i "$toy/seqs.fa" -o "$work/unused" --device cpu --workers 2 -t 3 > "$work/plan.json"
@@ -121,8 +128,8 @@ PY
 for sub in diagnose taxonomy benchmark transfer-support trim; do
     "$SUPERPHYLO_DIAG" "$sub" --help | grep -F "$sub"
 done
-"$cli" analyze --tree "$toy/trees/rep_0.nwk" -q > "$work/quiet.json" 2> "$work/quiet.err"
-"$cli" analyze --tree "$toy/trees/rep_0.nwk" > "$work/normal.json" 2> "$work/normal.err"
+"$cli" analyze --tree "$toy/trees/rep_0.nwk" --json -q > "$work/quiet.json" 2> "$work/quiet.err"
+"$cli" analyze --tree "$toy/trees/rep_0.nwk" --json > "$work/normal.json" 2> "$work/normal.err"
 test ! -s "$work/quiet.err"
 test -s "$work/normal.err"
 cmp "$work/quiet.json" "$work/normal.json"

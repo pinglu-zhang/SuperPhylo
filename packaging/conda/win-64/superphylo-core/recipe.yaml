@@ -1,0 +1,28 @@
+package:
+  name: superphylo-core
+  version: "1.0.0"
+
+source:
+  path: ../../../..
+
+build:
+  number: 1
+  string: win_1
+  script:
+    interpreter: bash
+    content: |
+      set -euxo pipefail
+      make -j"$(nproc)" PORTABLE=1 CXX="${CXX:-g++}" WIN_STATIC_LDFLAGS="-static"
+      mkdir -p "$PREFIX/Library/bin"
+      cp bin/supermre.exe "$PREFIX/Library/bin/supermre.exe"
+      cp bin/superphylo-diag.exe "$PREFIX/Library/bin/superphylo-diag.exe"
+
+tests:
+  - script:
+      - supermre --version
+      - superphylo-diag --version
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperPhylo
+  license: GPL-3.0-or-later
+  summary: Native C++17 consensus (supermre) and diagnostic (superphylo-diag) engines for SuperPhylo (Windows x86-64 static)

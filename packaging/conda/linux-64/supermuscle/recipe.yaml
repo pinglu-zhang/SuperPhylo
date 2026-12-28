@@ -1,0 +1,68 @@
+package:
+  name: supermuscle
+  version: "1.0.0"
+
+source:
+  path: ../../../../../muscle
+
+build:
+  number: 200
+  string: linux_200
+  script:
+    - |
+      set -euxo pipefail
+      cd gpu
+      CUDA_TGT="$BUILD_PREFIX/targets/x86_64-linux"
+      test -f "$CUDA_TGT/include/cuda_runtime.h"
+      test -f "$CUDA_TGT/lib/libcudart_static.a"
+      export CUDAHOSTCXX="$CXX"
+      export CPPFLAGS="${CPPFLAGS//-O2/}"
+      export CXXFLAGS="-std=c++14 -O3 -g -ffast-math -march=x86-64-v3 -DNDEBUG -fopenmp"
+      make -j"$(nproc)" PORTABLE=1 \
+        CXX="$CXX" \
+        CUDA_HOME="$CUDA_TGT" \
+        NVCC="$BUILD_PREFIX/bin/nvcc" \
+        CUDA_ARCHS="70 75 80 86 89 90 100 120" \
+        BUILD="$SRC_DIR/obj/supermuscle" \
+        TARGET="$SRC_DIR/bin/supermuscle"
+      make PORTABLE=1 install PREFIX="$PREFIX" \
+        BUILD="$SRC_DIR/obj/supermuscle" \
+        TARGET="$SRC_DIR/bin/supermuscle"
+      ldd "$PREFIX/bin/supermuscle"
+      if ldd "$PREFIX/bin/supermuscle" | grep -qiE 'libcudart|libcuda'; then
+        echo "ERROR: dynamic CUDA library linked in supermuscle!" >&2
+        exit 1
+      fi
+      READELF=$(command -v x86_64-conda-linux-gnu-readelf || command -v readelf)
+      "$READELF" -S "$PREFIX/bin/supermuscle" | grep -E "init_array|muscle_cuda_init"
+      bad=$("$READELF" -V "$PREFIX/bin/supermuscle" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 17)' || true)
+      if [ -n "$bad" ]; then
+        echo "ERROR: GLIBC > 2.17 symbols found: $bad" >&2
+        exit 1
+      fi
+
+requirements:
+  build:
+    - sysroot_linux-64 2.17.*
+    - gxx_linux-64 12.*
+    - cuda-nvcc 12.8.*
+    - cuda-cudart-dev 12.8.*
+    - cuda-cudart-static 12.8.*
+    - cuda-cccl_linux-64 12.8.*
+    - make
+    - patch
+  host:
+    - _openmp_mutex
+  run:
+    - __glibc >=2.17
+    - _openmp_mutex
+
+tests:
+  - script:
+      - supermuscle -version
+      - supermuscle -h | grep -E -- "-gpu\b"
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperMUSCLE
+  license: GPL-3.0-only
+  summary: Multiple sequence alignment and perturbation ensembles (unified x86-64 / glibc>=2.17 CPU + optional CUDA 12)

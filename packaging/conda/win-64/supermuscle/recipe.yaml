@@ -1,0 +1,35 @@
+package:
+  name: supermuscle
+  version: "1.0.0"
+
+source:
+  path: ../../../../../muscle
+
+build:
+  number: 200
+  string: win_200
+  script:
+    interpreter: bash
+    content: |
+      set -euxo pipefail
+      cd gpu
+      make -j"$(nproc)" \
+        CPU_ONLY=1 \
+        PORTABLE=1 \
+        CXX="${CXX:-g++}" \
+        ARCH_FLAGS="-march=x86-64-v3 -D_WIN32_WINNT=0x0601" \
+        WIN_STATIC_LDFLAGS="-static" \
+        BUILD="$SRC_DIR/obj/supermuscle" \
+        TARGET="$SRC_DIR/bin/supermuscle.exe"
+      mkdir -p "$PREFIX/Library/bin"
+      cp "$SRC_DIR/bin/supermuscle.exe" "$PREFIX/Library/bin/supermuscle.exe"
+
+tests:
+  - script:
+      - supermuscle --version
+      - supermuscle -h
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperMUSCLE
+  license: GPL-3.0-only
+  summary: Multiple sequence alignment and perturbation ensembles (Windows x86-64 static CPU build)

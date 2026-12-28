@@ -1,0 +1,35 @@
+package:
+  name: superphylo
+  version: "1.0.0"
+
+source:
+  path: ../../../..
+
+build:
+  number: 4
+  noarch: python
+  script:
+    - python -m pip install . --no-deps --no-build-isolation -vv
+
+requirements:
+  host:
+    - python >=3.9
+    - pip
+    - setuptools >=61.0
+  run:
+    - python >=3.9
+    - superphylo-core ==1.0.0 *_1
+    - supermuscle >=1.0.0,<2
+    - superfasttree >=1.0.0,<2
+    - zstd
+
+tests:
+  - script:
+      - superphylo --version
+      - superphylo check --json
+      - superphylo analyze --help
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperPhylo
+  license: GPL-3.0-or-later
+  summary: End-to-end perturbation-ensemble phylogenetic inference, SuperMRE consensus, and diagnostics

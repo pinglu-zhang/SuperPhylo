@@ -1,0 +1,42 @@
+package:
+  name: superphylo-core
+  version: "1.0.0"
+
+source:
+  path: ../../../..
+
+build:
+  number: 1
+  string: osx_1
+  script:
+    - |
+      set -euxo pipefail
+      make -j"$(sysctl -n hw.ncpu)" \
+        CXX=/usr/bin/clang++ \
+        CXXFLAGS="-O3 -std=c++17 -mmacosx-version-min=11.0 -Xpreprocessor -fopenmp -I$PREFIX/include -Wall -Wextra" \
+        LDFLAGS="-L$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib"
+      make install PREFIX="$PREFIX"
+      for bin in "$PREFIX/bin/supermre" "$PREFIX/bin/superphylo-diag"; do
+        otool -L "$bin"
+        if otool -L "$bin" | grep -qE '/opt/homebrew|/usr/local'; then
+          echo "ERROR: non-portable Homebrew linkage in $bin" >&2
+          exit 1
+        fi
+      done
+
+requirements:
+  host:
+    - llvm-openmp
+  run:
+    - __osx >=11.0
+    - llvm-openmp
+
+tests:
+  - script:
+      - supermre --version
+      - superphylo-diag --version
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperPhylo
+  license: GPL-3.0-or-later
+  summary: Native C++17 consensus (supermre) and diagnostic (superphylo-diag) engines for SuperPhylo (Apple Silicon ARM64)

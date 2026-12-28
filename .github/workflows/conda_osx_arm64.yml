@@ -39,21 +39,21 @@ jobs:
       - name: Checkout SuperPhylo
         uses: actions/checkout@v4
         with:
-          path: src/SuperPhylo
+          path: SuperPhylo
 
       - name: Checkout SuperMUSCLE
         uses: actions/checkout@v4
         with:
           repository: pinglu-zhang/SuperMUSCLE
           ref: ${{ inputs.supermuscle_ref || 'main' }}
-          path: src/muscle
+          path: muscle
 
       - name: Checkout SuperFastTree
         uses: actions/checkout@v4
         with:
           repository: pinglu-zhang/SuperFastTree
           ref: ${{ inputs.superfasttree_ref || 'master' }}
-          path: src/superFastTree
+          path: superFastTree
 
       - name: Setup micromamba with rattler-build and anaconda-client
         uses: mamba-org/setup-micromamba@v2
@@ -64,188 +64,15 @@ jobs:
             rattler-build
             anaconda-client
 
-      - name: Generate osx-arm64 Conda recipes
-        shell: bash -el {0}
-        env:
-          PKG_VERSION: ${{ inputs.version || '1.0.0' }}
-        run: |
-          set -euo pipefail
-          mkdir -p recipes/supermuscle recipes/superfasttree recipes/superphylo-core conda-out
-
-          # Ensure SuperFastTree respects explicit Conda OpenMP flags rather than runner Homebrew libomp.
-          python3 - "${GITHUB_WORKSPACE}/src/superFastTree/CMakeLists.txt" <<'PYEOF'
-          import sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          txt = p.read_text()
-          old = 'if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")'
-          new = 'if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT OpenMP_CXX_FLAGS)'
-          if old in txt and new not in txt:
-              p.write_text(txt.replace(old, new, 1))
-          PYEOF
-
-          cat > recipes/supermuscle/recipe.yaml <<EOF
-          package:
-            name: supermuscle
-            version: "${PKG_VERSION}"
-
-          source:
-            path: ${GITHUB_WORKSPACE}/src/muscle
-
-          build:
-            number: 200
-            string: osx_200
-            script:
-              - |
-                set -euxo pipefail
-                cd gpu
-                make -j"\$(sysctl -n hw.ncpu)" \
-                  CPU_ONLY=1 \
-                  PORTABLE=1 \
-                  CXX=/usr/bin/clang++ \
-                  ARCH_FLAGS="-mmacosx-version-min=11.0" \
-                  OMP_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
-                  OMP_LDFLAGS="-L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib" \
-                  BUILD="\$SRC_DIR/obj/supermuscle" \
-                  TARGET="\$SRC_DIR/bin/supermuscle"
-                make CPU_ONLY=1 PORTABLE=1 install PREFIX="\$PREFIX" \
-                  BUILD="\$SRC_DIR/obj/supermuscle" \
-                  TARGET="\$SRC_DIR/bin/supermuscle"
-                otool -L "\$PREFIX/bin/supermuscle"
-                if otool -L "\$PREFIX/bin/supermuscle" | grep -qE '/opt/homebrew|/usr/local'; then
-                  echo "ERROR: non-portable Homebrew linkage in supermuscle" >&2
-                  exit 1
-                fi
-
-          requirements:
-            host:
-              - llvm-openmp
-            run:
-              - __osx >=11.0
-              - llvm-openmp
-
-          tests:
-            - script:
-                - supermuscle -version
-                - supermuscle -h
-
-          about:
-            homepage: https://github.com/pinglu-zhang/SuperMUSCLE
-            license: GPL-3.0-only
-            summary: Multiple sequence alignment and perturbation ensembles (Apple Silicon ARM64 CPU build)
-          EOF
-
-          cat > recipes/superfasttree/recipe.yaml <<EOF
-          package:
-            name: superfasttree
-            version: "${PKG_VERSION}"
-
-          source:
-            path: ${GITHUB_WORKSPACE}/src/superFastTree
-
-          build:
-            number: 200
-            string: osx_200
-            script:
-              - |
-                set -euxo pipefail
-                cmake -S . -B build \
-                  -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-                  -DCMAKE_C_COMPILER=/usr/bin/clang \
-                  -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-                  -DCMAKE_INSTALL_PREFIX="\$PREFIX" \
-                  -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
-                  -DOpenMP_C_LIB_NAMES="omp" \
-                  -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I\$PREFIX/include" \
-                  -DOpenMP_CXX_LIB_NAMES="omp" \
-                  -DOpenMP_omp_LIBRARY="\$PREFIX/lib/libomp.dylib" \
-                  -DCMAKE_INSTALL_RPATH="@loader_path/../lib" \
-                  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-                  -DPORTABLE=ON \
-                  -DUSE_CUDA=OFF \
-                  -DBUILD_TESTING=OFF
-                cmake --build build -j"\$(sysctl -n hw.ncpu)"
-                cmake --install build
-                otool -L "\$PREFIX/bin/superfasttree"
-                if otool -L "\$PREFIX/bin/superfasttree" | grep -qE '/opt/homebrew|/usr/local'; then
-                  echo "ERROR: non-portable Homebrew linkage in superfasttree" >&2
-                  exit 1
-                fi
-
-          requirements:
-            build:
-              - cmake >=3.20,<4
-            host:
-              - llvm-openmp
-            run:
-              - __osx >=11.0
-              - llvm-openmp
-
-          tests:
-            - script:
-                - superfasttree --version
-                - superfasttree --help
-
-          about:
-            homepage: https://github.com/pinglu-zhang/SuperFastTree
-            license: GPL-3.0-only
-            summary: Approximately maximum-likelihood phylogenetic tree inference with Gamma4 refinement (Apple Silicon ARM64 CPU build)
-          EOF
-
-          cat > recipes/superphylo-core/recipe.yaml <<EOF
-          package:
-            name: superphylo-core
-            version: "${PKG_VERSION}"
-
-          source:
-            path: ${GITHUB_WORKSPACE}/src/SuperPhylo
-
-          build:
-            number: 1
-            string: osx_1
-            script:
-              - |
-                set -euxo pipefail
-                make -j"\$(sysctl -n hw.ncpu)" \
-                  CXX=/usr/bin/clang++ \
-                  CXXFLAGS="-O3 -std=c++17 -mmacosx-version-min=11.0 -Xpreprocessor -fopenmp -I\$PREFIX/include -Wall -Wextra" \
-                  LDFLAGS="-L\$PREFIX/lib -lomp -Wl,-rpath,@loader_path/../lib"
-                make install PREFIX="\$PREFIX"
-                for bin in "\$PREFIX/bin/supermre" "\$PREFIX/bin/superphylo-diag"; do
-                  otool -L "\$bin"
-                  if otool -L "\$bin" | grep -qE '/opt/homebrew|/usr/local'; then
-                    echo "ERROR: non-portable Homebrew linkage in \$bin" >&2
-                    exit 1
-                  fi
-                done
-
-          requirements:
-            host:
-              - llvm-openmp
-            run:
-              - __osx >=11.0
-              - llvm-openmp
-
-          tests:
-            - script:
-                - supermre --version
-                - superphylo-diag --version
-
-          about:
-            homepage: https://github.com/pinglu-zhang/SuperPhylo
-            license: GPL-3.0-or-later
-            summary: Native C++17 consensus (supermre) and diagnostic (superphylo-diag) engines for SuperPhylo (Apple Silicon ARM64)
-          EOF
-
-      - name: Build osx-arm64 Conda packages
+      - name: Build osx-arm64 Conda packages from checked-in recipes
         shell: bash -el {0}
         run: |
           set -euo pipefail
+          mkdir -p conda-out
           for pkg in supermuscle superfasttree superphylo-core; do
             echo "=== Building $pkg (osx-arm64) ==="
             if ! rattler-build build \
-              --recipe "recipes/${pkg}/recipe.yaml" \
+              --recipe "SuperPhylo/packaging/conda/osx-arm64/${pkg}/recipe.yaml" \
               --output-dir conda-out \
               --channel conda-forge > "build_${pkg}.log" 2>&1; then
               tail -n 30 "build_${pkg}.log" | while IFS= read -r line; do echo "::error::[$pkg] $line"; done
@@ -271,7 +98,7 @@ jobs:
             micromamba run -n smoke superphylo --version
             micromamba run -n smoke superphylo check --strict --json
             micromamba run -n smoke superphylo run \
-              -i src/SuperPhylo/examples/toy_20seq/seqs.fa \
+              -i SuperPhylo/examples/toy_20seq/seqs.fa \
               -o "${RUNNER_TEMP}/osx_conda_smoke" \
               -k 3 -t 2 --device cpu
             test -s "${RUNNER_TEMP}/osx_conda_smoke/superphylo.nwk"

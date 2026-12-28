@@ -1,0 +1,29 @@
+package:
+  name: superfasttree
+  version: "1.0.0"
+
+source:
+  path: ../../../../../superFastTree
+
+build:
+  number: 200
+  string: win_200
+  script:
+    - cmake -S . -B build -DPORTABLE=ON -DUSE_CUDA=OFF -DBUILD_TESTING=OFF
+    - cmake --build build --config Release --parallel
+    - if not exist "%LIBRARY_BIN%" mkdir "%LIBRARY_BIN%"
+    - copy /Y build\Release\superfasttree.exe "%LIBRARY_BIN%\superfasttree.exe"
+
+requirements:
+  build:
+    - cmake >=3.20,<4
+
+tests:
+  - script:
+      - superfasttree --version
+      - superfasttree --help
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperFastTree
+  license: GPL-3.0-only
+  summary: Approximately maximum-likelihood phylogenetic tree inference with Gamma4 refinement (Windows x86-64 CPU build)

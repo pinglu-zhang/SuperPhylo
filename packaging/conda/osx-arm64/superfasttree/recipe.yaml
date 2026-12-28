@@ -1,0 +1,55 @@
+package:
+  name: superfasttree
+  version: "1.0.0"
+
+source:
+  path: ../../../../../superFastTree
+
+build:
+  number: 200
+  string: osx_200
+  script:
+    - |
+      set -euxo pipefail
+      cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+        -DCMAKE_C_COMPILER=/usr/bin/clang \
+        -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I$PREFIX/include" \
+        -DOpenMP_C_LIB_NAMES="omp" \
+        -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I$PREFIX/include" \
+        -DOpenMP_CXX_LIB_NAMES="omp" \
+        -DOpenMP_omp_LIBRARY="$PREFIX/lib/libomp.dylib" \
+        -DCMAKE_INSTALL_RPATH="@loader_path/../lib" \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DPORTABLE=ON \
+        -DUSE_CUDA=OFF \
+        -DBUILD_TESTING=OFF
+      cmake --build build -j"$(sysctl -n hw.ncpu)"
+      cmake --install build
+      otool -L "$PREFIX/bin/superfasttree"
+      if otool -L "$PREFIX/bin/superfasttree" | grep -qE '/opt/homebrew|/usr/local'; then
+        echo "ERROR: non-portable Homebrew linkage in superfasttree" >&2
+        exit 1
+      fi
+
+requirements:
+  build:
+    - cmake >=3.20,<4
+  host:
+    - llvm-openmp
+  run:
+    - __osx >=11.0
+    - llvm-openmp
+
+tests:
+  - script:
+      - superfasttree --version
+      - superfasttree --help
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperFastTree
+  license: GPL-3.0-only
+  summary: Approximately maximum-likelihood phylogenetic tree inference with Gamma4 refinement (Apple Silicon ARM64 CPU build)

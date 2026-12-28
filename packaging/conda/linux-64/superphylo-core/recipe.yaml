@@ -1,0 +1,44 @@
+package:
+  name: superphylo-core
+  version: "1.0.0"
+
+source:
+  path: ../../../..
+
+build:
+  number: 1
+  string: linux_1
+  script:
+    - |
+      set -euxo pipefail
+      make -j"$(nproc)" CXX="$CXX" CXXFLAGS="-O3 -std=c++17 -fopenmp -march=x86-64 -Wall -Wextra"
+      make install PREFIX="$PREFIX"
+      READELF=$(command -v x86_64-conda-linux-gnu-readelf || command -v readelf)
+      for bin in "$PREFIX/bin/supermre" "$PREFIX/bin/superphylo-diag"; do
+        bad=$("$READELF" -V "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 17)' || true)
+        if [ -n "$bad" ]; then
+          echo "ERROR: GLIBC > 2.17 symbols in $bin: $bad" >&2
+          exit 1
+        fi
+      done
+
+requirements:
+  build:
+    - sysroot_linux-64 2.17.*
+    - gxx_linux-64 12.*
+    - make
+  host:
+    - _openmp_mutex
+  run:
+    - __glibc >=2.17
+    - _openmp_mutex
+
+tests:
+  - script:
+      - supermre --version
+      - superphylo-diag --version
+
+about:
+  homepage: https://github.com/pinglu-zhang/SuperPhylo
+  license: GPL-3.0-or-later
+  summary: Native C++17 consensus (supermre) and diagnostic (superphylo-diag) engines for SuperPhylo (universal x86-64 / glibc>=2.17)
