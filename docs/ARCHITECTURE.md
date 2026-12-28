@@ -48,6 +48,8 @@ The diagnostic program matches bipartitions using 128-bit split keys.
 | **5. Consensus & Refit** | `consensus.py` | Runs `bin/supermre` (`Proj20` or `--strict-binary`), optional `-nome -mllen` ML branch-length refit + `superphylo-diag transfer-support`, optional `midpoint`/`minvar`/`outgroup`/`outgroup-tolerant` rooting, and reversible original leaf-ID restoration (`restore_leaf_ids`). |
 | **6. Analysis** | `analysis/` | Stratified EBC/SH/TBE diagnostics, rogue-taxon QC attribution, multi-rank taxonomy monophyly & novel-sequence placement (`placement.py`), reference comparisons, convergence curves, lean `visualization/` (`superphylo.nhx`, opt-in `--itol` & `--dual-support`) and `supplementary/` non-empty tables. |
 
+For the exact standalone CLI commands (`supermuscle`, `superphylo-diag trim`, `superfasttree`, `supermre`, and `superphylo-diag` / `superphylo analyze`) executed behind each stage of `superphylo run`, see [USER_GUIDE.md — Under the Hood: Running Each Stage Manually](USER_GUIDE.md#9-under-the-hood-running-each-stage-manually).
+
 ---
 
 ## 4. Repository Layout

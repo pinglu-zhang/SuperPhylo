@@ -224,3 +224,126 @@ Pass `-o <dir>` to override the output directory, or pass `--json` without `-o` 
 Use `--tax-col phylum` or a 0-based index. Column 0 is `leaf_id` and column 1 is the first rank. `--tax-col all` selects every rank. With no header, two columns give rank `taxon` and wider tables use `rank_1`, `rank_2` and so on.
 
 Use `supplementary/summary.json` to identify current outputs. For an independent analysis choose a new output directory.
+
+---
+
+## 9. Under the Hood: Running Each Stage Manually
+
+`superphylo run` orchestrates the underlying native binaries (`supermuscle`, `superphylo-diag`, `superfasttree`, and `supermre`) with automatic input QC, reversible Newick ID sanitization, checkpointing, and worker/GPU scheduling. To inspect or reproduce the workflow step by step—or integrate individual stages into a custom pipeline—you can invoke each tool directly as shown below.
+
+All commands run on **CPU by default**; add `-gpu` to `supermuscle` and `superfasttree` to enable CUDA 12 GPU acceleration (automatically falling back to CPU if no compatible GPU is present).
+
+### Stage 1: Input Preparation (QC)
+
+In automated mode, `superphylo run` automatically detects the sequence alphabet (`protein` vs. `nucleotide`), checks for duplicate/empty records, and reversibly sanitizes Newick-unsafe sequence IDs (`work/qc/id_map.tsv`). When running the tools manually, ensure your input FASTA has unique, Newick-safe sequence headers (avoiding `:`, `,`, `(`, `)`, `;`, `[`, `]`, or whitespace inside IDs).
+
+```bash
+mkdir -p manual_run/{msa,trim,trees}
+```
+
+### Stage 2: Stratified Perturbation MSAs (`supermuscle`)
+
+By default (`--preset balanced`, `K=25`), `superphylo run` generates one unperturbed baseline (`none_0`) plus 24 stratified perturbation alignments (`4` guide-tree permutations × `6` HMM seeds). Replace `-amino` with `-nt` for nucleotide inputs, and use `-align` instead of `-super5` for small datasets if preferred.
+
+```bash
+# Baseline unperturbed alignment (none_0)
+supermuscle -super5 seqs.fa -amino -perm none -perturb 0 -t 8 -o manual_run/msa/none_0.afa
+
+# Stratified perturbations (K=25 full schedule: 4 permutations x 6 seeds = 24 replicates)
+for perm in none abc acb bca; do
+  for seed in 1 2 3 4 5 6; do
+    supermuscle -super5 seqs.fa -amino \
+      -perm "$perm" -perturb "$seed" \
+      -t 8 -o "manual_run/msa/${perm}_${seed}.afa"
+    # Add `-gpu` (or `-gpu -gpu_device 0`) to enable CUDA GPU acceleration
+  done
+done
+```
+
+### Stage 3: Streaming Gap-Column Trimming (`superphylo-diag trim`)
+
+By default, SuperPhylo removes alignment columns with more than 90% gaps (`--max-gap 0.90`; set `1.0` to skip trimming):
+
+```bash
+for afa in manual_run/msa/*.afa; do
+  name=$(basename "$afa")
+  superphylo-diag trim --in "$afa" --out "manual_run/trim/$name" --max-gap 0.90
+done
+```
+
+### Stage 4: Replicate ML Tree Inference (`superfasttree`)
+
+Infer one maximum-likelihood tree per trimmed alignment (`-lg` for protein, or `-nt -gtr` for nucleotide):
+
+```bash
+for afa in manual_run/trim/*.afa; do
+  stem=$(basename "$afa" .afa)
+  superfasttree -lg -gamma -double-precision -t 8 \
+    -o "manual_run/trees/${stem}.nwk" "$afa"
+  # For nucleotide alignments, replace `-lg` with `-nt -gtr`.
+  # Add `-gpu` (or `-gpu -gpu-device 0`) to enable CUDA GPU acceleration.
+done
+```
+
+### Stage 5: Consensus Construction (`supermre`) & Optional Branch-Length Refit
+
+Combine all replicate trees into the `SuperMRE` (`Proj20`) consensus tree with EBC branch supports and median replicate branch lengths:
+
+```bash
+# Standard Proj20 consensus (matches --preset balanced)
+supermre -t 8 -o manual_run/superphylo.nwk manual_run/trees/*.nwk
+```
+
+Optional ML branch-length refitting (what `--refit` / `--preset accurate` does):
+
+```bash
+# 1. Also export the pre-collapse strictly binary MRE topology (--binary-out)
+supermre -t 8 \
+  --binary-out manual_run/consensus_binary.nwk \
+  -o manual_run/consensus_proj20.nwk \
+  manual_run/trees/*.nwk
+
+# 2. Fit ML branch lengths on the fixed binary topology using the baseline alignment
+superfasttree -nome -mllen -intree manual_run/consensus_binary.nwk \
+  -lg -gamma -double-precision -t 8 \
+  -o manual_run/consensus_mllen.nwk manual_run/trim/none_0.afa
+
+# 3. Transfer exact EBC supports onto the refitted tree (exact for strictly binary consensus;
+#    for Proj20 multifurcating trees, `superphylo run --refit` also re-contracts collapsed edges)
+superphylo-diag transfer-support \
+  --topology manual_run/consensus_mllen.nwk \
+  --support manual_run/consensus_proj20.nwk \
+  --out manual_run/superphylo.nwk
+```
+
+### Stage 6: Diagnostics, Taxonomy & Report (`superphylo analyze` or `superphylo-diag`)
+
+You can run the high-level `superphylo analyze` command to generate `report.md`, `visualization/annotated.nhx`, and non-empty diagnostic tables, or invoke the native C++ `superphylo-diag` subcommands directly:
+
+```bash
+# High-level diagnostic report + NHX tree (or pass `manual_run/trees/` directly to skip Stage 5)
+superphylo analyze manual_run/superphylo.nwk -r manual_run/trees/ --tax taxonomy.tsv -o manual_run/analysis
+
+# Equivalent low-level native C++ diagnostic commands:
+superphylo-diag diagnose \
+  --tree manual_run/superphylo.nwk \
+  --replicates manual_run/trees/*.nwk \
+  --support-kind ebc \
+  --out-dir manual_run/diag_raw -t 8
+
+superphylo-diag taxonomy \
+  --tree manual_run/superphylo.nwk \
+  --tax taxonomy.tsv \
+  --col phylum \
+  --details manual_run/diag_raw/taxonomy_phylum.tsv \
+  --replicates manual_run/trees/*.nwk -t 8
+```
+
+### Equivalent Automated Command
+
+All six stages above (plus automatic alphabet detection, reversible ID sanitization, resumable checkpoints, and multi-worker/multi-GPU scheduling) are equivalent to:
+
+```bash
+superphylo run -i seqs.fa -o auto_out -t 8 --tax taxonomy.tsv
+# Add `--gpu` (or `--gpus 0,1`) to enable CUDA GPU acceleration, or `--preset accurate` to include ML refitting.
+```
