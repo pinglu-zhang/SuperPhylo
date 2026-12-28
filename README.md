@@ -59,30 +59,19 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0 \
   superphylo check --strict
 ```
 
-### 2. Run a Minimal Example (No External Files Needed)
+### 2. Run a Minimal Example
 
-Right after installing via Conda, copy and run this self-contained 6-sequence end-to-end example (~1 second):
+A small 20-sequence example FASTA is bundled at [`examples/toy_20seq/seqs.fa`](examples/toy_20seq/seqs.fa) (~1 second):
 
 ```bash
-cat << 'EOF' > demo.fa
->Taxon_A1
-MKTLLVAVLLALVSAQPKLVGGHQARTGTPDSKIVYFDVE
->Taxon_A2
-MKTLLVAVLLALVSAPKLIGGHQARTGTPDSKIVYFDVE
->Taxon_B1
-MKTFLIAVLLLVSAQPKLVGGHKARTGNPESKIVYYDVE
->Taxon_B2
-MKTFLIAVLLLVSAQPKLVGGHRARTGNPESKIVYYDIE
->Taxon_C1
-MKTVLVVVLALVSAQPKLAGGHEVRAGTPDSRIVYFDIE
->Taxon_C2
-MKTVLVVVLALVSAQPKLAGGHQVRAGTPDSRIVYFDIE
-EOF
+# If you installed via Conda/Docker without cloning the repo, download the example file first:
+curl -fsSLO https://raw.githubusercontent.com/pinglu-zhang/SuperPhylo/main/examples/toy_20seq/seqs.fa
+# (If running inside a cloned repo, pass examples/toy_20seq/seqs.fa directly.)
 
 # End-to-end alignment, ML tree ensemble (K=5), SuperMRE consensus, and diagnostics (CPU by default)
-superphylo run -i demo.fa -o demo_out -k 5 -t 4
+superphylo run -i seqs.fa -o demo_out -k 5 -t 4
 # Optional CUDA GPU acceleration (falls back to CPU if no compatible GPU is available):
-# superphylo run -i demo.fa -o demo_out -k 5 -t 4 --gpu
+# superphylo run -i seqs.fa -o demo_out -k 5 -t 4 --gpu
 
 cat demo_out/superphylo.nwk
 cat demo_out/report.md
@@ -92,7 +81,7 @@ Using Docker instead of Conda:
 
 ```bash
 docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
-  superphylo run -i /data/demo.fa -o /data/demo_out -k 5 -t 4
+  superphylo run -i /data/seqs.fa -o /data/demo_out -k 5 -t 4
 ```
 
 ### 3. Build from Source (Linux, macOS, and Windows)
