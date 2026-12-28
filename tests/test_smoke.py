@@ -135,8 +135,14 @@ class SuperPhyloTestSuite(unittest.TestCase):
             self.assertTrue(plan["double_precision"])
             self.assertEqual(plan["worker_threads_total"], 6)
             self.assertEqual(plan["effective_workers"], 3)
-            self.assertEqual(plan["requested_device"], "auto")
-            self.assertIn(plan["effective_device"], ("auto", "cpu"))
+            self.assertEqual(plan["requested_device"], "cpu")
+            self.assertEqual(plan["effective_device"], "cpu")
+            gpu_plan = self._dry_run("-i", fasta, "-o", dest, "-gpu")
+            self.assertEqual(gpu_plan["requested_device"], "gpu")
+            self.assertEqual(gpu_plan["effective_device"], "gpu")
+            gpu_plan2 = self._dry_run("-i", fasta, "-o", dest, "--gpu")
+            self.assertEqual(gpu_plan2["requested_device"], "gpu")
+            self.assertEqual(gpu_plan2["effective_device"], "gpu")
             short = self._dry_run("-i", fasta, "-o", dest, "--until", "align",
                                   "-k", 1, "--device", "cpu", "--workers", 4)
             self.assertEqual(short["stages"], ["qc", "align"])
@@ -190,8 +196,8 @@ class SuperPhyloTestSuite(unittest.TestCase):
             for bad in (["-i", str(root / "missing")], ["--msa", str(src), "-k", "1"],
                         ["--msa", str(src), "--until", "align"], ["-i", str(src), "--max-gap", "nan"],
                         ["-i", str(src), "--device", "cpu", "--gpus", "0"],
+                        ["-i", str(src), "--device", "cpu", "--gpu"],
                         ["-i", str(src), "--max-gap", "1.1"],
-                        ["--msa", str(src), "--engine", "veryfasttree", "--device", "gpu"],
                         ["-i", str(src), "--alphabet", "protein", "--model", "gtr"]):
                 with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
                     rc = cli_main(["run", "--dry-run", "-o", str(root / "unused"), *bad])
@@ -243,7 +249,8 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 self.assertEqual(cli_main(args), 0)
             self.assertEqual(json.loads(out.getvalue())["alphabet"], "protein")
             cfg = json.loads((root / "work/run_config.json").read_text())
-            self.assertEqual(cfg["tree_ext"], "NONE")
+            self.assertEqual(cfg["tree_ext"], "AUTO")
+            self.assertEqual(cfg["effective_device"], "cpu")
             self.assertEqual(cfg["effective_device"], cfg["requested_device"])
             self.assertEqual(cfg["worker_threads_total"], 6)
             spec = json.loads((root / "work/qc/qc.done.json").read_text())["spec"]["parameters"]
@@ -648,22 +655,42 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 force=False,
                 tools=ToolPaths(superfasttree=mock_bin),
             )
-            trees = run_tree_ensemble(msas, root / "trees", cfg)
-            self.assertEqual(len(trees), 2)
-            lines = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 2)
-            self.assertTrue(any("-nt -gtr" in ln for ln in lines))
-            self.assertTrue(any("-ext CUDA" in ln for ln in lines))
-            self.assertTrue(any("GPU=0" in ln or "GPU=1" in ln for ln in lines))
+            with patch("superphylo.config.available_gpu_ids", return_value=["0", "1"]):
+                trees = run_tree_ensemble(msas, root / "trees", cfg)
+                self.assertEqual(len(trees), 2)
+                lines = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(any("-nt -gtr" in ln for ln in lines))
+                self.assertTrue(any("-ext CUDA" in ln for ln in lines))
+                self.assertTrue(any("GPU=0" in ln or "GPU=1" in ln for ln in lines))
 
-            # Second run without --force skips both
-            run_tree_ensemble(msas, root / "trees", cfg)
-            self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 2)
+                # Second run without --force skips both
+                run_tree_ensemble(msas, root / "trees", cfg)
+                self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 2)
 
-            # Third run WITH --force re-executes both
-            cfg.force = True
-            run_tree_ensemble(msas, root / "trees", cfg)
-            self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 4)
+                # Third run WITH --force re-executes both
+                cfg.force = True
+                run_tree_ensemble(msas, root / "trees", cfg)
+                self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 4)
+
+            # Without visible GPUs, --gpus / --gpu must cleanly fall back to CPU (no -ext CUDA)
+            log_file.unlink()
+            cfg_fb = RunConfig(
+                output_dir=root / "out_fb",
+                tree_engine="superfasttree",
+                tree_model="auto",
+                gpus="0,1",
+                threads=4,
+                force=True,
+                tools=ToolPaths(superfasttree=mock_bin),
+            )
+            with patch("superphylo.config.available_gpu_ids", return_value=[]):
+                self.assertEqual(cfg_fb.resolve_tree_device(probe=True), "cpu")
+                run_tree_ensemble(msas[:1], root / "trees_fb", cfg_fb)
+            fb_lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(fb_lines), 1)
+            self.assertNotIn("-ext CUDA", fb_lines[0])
+            self.assertIn("GPU=NONE", fb_lines[0])
 
     def test_end_to_end_analyze_report_and_itol(self) -> None:
         diag = ToolPaths.discover().superphylo_diag
@@ -812,7 +839,7 @@ class SuperPhyloTestSuite(unittest.TestCase):
             fa.write_text(">A\nACGT\n>B\nACGA\n", encoding="utf-8")
             reps = stratified_replicates(2)
 
-            # 1. With --gpus 0,1 -> must pass -gpu, set CUDA_VISIBLE_DEVICES, and archive log
+            # 1. With --gpus 0,1 and visible GPUs -> must pass -gpu, set CUDA_VISIBLE_DEVICES, and archive log
             cfg_gpu = RunConfig(
                 output_dir=root / "out_gpu",
                 gpus="0,1",
@@ -820,7 +847,8 @@ class SuperPhyloTestSuite(unittest.TestCase):
                 quiet=True,
                 tools=ToolPaths(supermuscle=mock_muscle),
             )
-            msas_gpu = run_msa_ensemble(fa, root / "out_gpu" / "msa", reps, cfg_gpu)
+            with patch("superphylo.config.available_gpu_ids", return_value=["0", "1"]):
+                msas_gpu = run_msa_ensemble(fa, root / "out_gpu" / "msa", reps, cfg_gpu)
             self.assertEqual(len(msas_gpu), 2)
             lines_gpu = call_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_gpu), 2)
@@ -829,6 +857,23 @@ class SuperPhyloTestSuite(unittest.TestCase):
             log_file = root / "out_gpu" / "work" / "logs" / "msa" / "none_0.log"
             self.assertTrue(log_file.is_file())
             self.assertIn("mock muscle stderr banner", log_file.read_text(encoding="utf-8"))
+
+            # 1b. With --gpu and NO visible GPU -> falls back cleanly to CPU without -gpu
+            call_log.unlink()
+            cfg_fb = RunConfig(
+                output_dir=root / "out_gpu_fb",
+                requested_device="gpu",
+                threads=4,
+                quiet=True,
+                tools=ToolPaths(supermuscle=mock_muscle),
+            )
+            with patch("superphylo.config.available_gpu_ids", return_value=[]):
+                self.assertEqual(cfg_fb.resolve_msa_device(probe=True), "cpu")
+                self.assertTrue(cfg_fb.gpu_fallback_reasons())
+                run_msa_ensemble(fa, root / "out_gpu_fb" / "msa", reps[:1], cfg_fb)
+            lines_fb = call_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_fb), 1)
+            self.assertNotIn(" -gpu", lines_fb[0])
 
             # 2. CPU-only mode -> must NOT pass -gpu
             call_log.unlink()
@@ -1346,9 +1391,14 @@ class SuperPhyloTestSuite(unittest.TestCase):
             fa = root / "in.fa"
             fa.write_text(">A\nACGT\n>B\nACGA\n>C\nTCGT\n>D\nTCGA\n", encoding="utf-8")
             reps = stratified_replicates(1)
+            # Default mode runs CPU even when CUDA hardware is present; --device auto / --gpu enables GPU
+            cfg_default = RunConfig(output_dir=root / "out_def", threads=2,
+                                    quiet=True, tools=ToolPaths(supermuscle=mock_muscle))
+            with patch("superphylo.config.available_gpu_ids", return_value=["0"]):
+                self.assertEqual(cfg_default.resolve_msa_device(probe=True), "cpu")
             cfg = RunConfig(output_dir=root / "out_auto", requested_device="auto", threads=2,
                             quiet=True, tools=ToolPaths(supermuscle=mock_muscle))
-            with patch("superphylo.config.has_cuda_hardware", return_value=True):
+            with patch("superphylo.config.available_gpu_ids", return_value=["0"]):
                 self.assertEqual(cfg.resolve_msa_device(probe=True), "gpu")
                 run_msa_ensemble(fa, root / "out_auto/msa", reps, cfg)
             self.assertIn(" -gpu", call_log.read_text(encoding="utf-8"))

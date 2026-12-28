@@ -70,12 +70,17 @@ def validate_stems(files: List[Path]) -> None:
 
 def tree_spec(source: dict, cfg: RunConfig, alphabet: str) -> dict:
     zstd = cfg.tools.identity("zstd") if source["path"].lower().endswith(".zst") and cfg.tools.zstd else None
+    use_gpu = cfg.resolve_tree_device(probe=True) == "gpu"
+    eff_ext = "CUDA" if (use_gpu and cfg.tree_engine == "superfasttree") else (
+        "AUTO" if cfg.tree_ext.upper() == "CUDA" else cfg.tree_ext
+    )
     return stage_spec("tree", [source], cfg.tools.identity(cfg.tree_engine), zstd=zstd,
                       tree_engine=cfg.tree_engine, tree_model=cfg.tree_model,
                       msa_mode=cfg.msa_mode, requested_alphabet=cfg.alphabet,
                       alphabet=alphabet, model_flags=build_model_flags(cfg.tree_model, alphabet),
                       tree_gamma=cfg.tree_gamma, double_precision=cfg.double_precision,
-                      tree_ext=cfg.tree_ext, threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus))
+                      tree_ext=eff_ext, threads=cfg.threads,
+                      gpus=parse_gpu_ids(cfg.gpus) if use_gpu else [])
 
 
 def run_tree_ensemble(
@@ -88,8 +93,8 @@ def run_tree_ensemble(
 ) -> List[Path]:
     """Infer one ML tree per trimmed replicate MSA with multi-GPU scheduling & atomic resume."""
     validate_stems(trimmed_msas)
-    request_gpu = bool(parse_gpu_ids(cfg.gpus)) or cfg.tree_ext.upper() == "CUDA"
-    binary = cfg.tools.require(cfg.tree_engine, gpu=request_gpu)
+    binary = cfg.tools.require(cfg.tree_engine, gpu=False)
+    request_gpu = cfg.resolve_tree_device(probe=True) == "gpu"
     if not trimmed_msas:
         raise ValueError("No trimmed MSA files supplied to run_tree_ensemble.")
 
@@ -100,7 +105,7 @@ def run_tree_ensemble(
         eff_alphabet = detect_msa_alphabet(trimmed_msas[0], zstd_bin=cfg.tools.zstd)
     model_flags = build_model_flags(cfg.tree_model, eff_alphabet)
 
-    gpu_ids = parse_gpu_ids(cfg.gpus)
+    gpu_ids = parse_gpu_ids(cfg.gpus) if request_gpu else []
     gpu_pool: Optional["queue.Queue[str]"] = None
     if gpu_ids:
         gpu_pool = queue.Queue()
@@ -108,7 +113,7 @@ def run_tree_ensemble(
             gpu_pool.put(gid)
 
     total = len(trimmed_msas)
-    max_workers = cfg.effective_workers(total)
+    max_workers = cfg.effective_workers(total, probe=True)
     done_counter = [0]
     counter_lock = threading.Lock()
 
@@ -145,10 +150,9 @@ def run_tree_ensemble(
                 cmd += ["-threads", str(cfg.threads)]
 
                 ext = (cfg.tree_ext or "AUTO").strip().upper()
-                if ext == "AUTO":
-                    if gpu_id is not None and cfg.tree_engine == "superfasttree":
-                        cmd += ["-ext", "CUDA"]
-                else:
+                if request_gpu and cfg.tree_engine == "superfasttree":
+                    cmd += ["-ext", "CUDA"]
+                elif ext not in ("AUTO", "CUDA"):
                     cmd += ["-ext", ext]
 
                 cmd += ["-out", str(tmp_nwk), str(plain_msa)]

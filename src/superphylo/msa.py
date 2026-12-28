@@ -14,11 +14,12 @@ from .runner import file_record, load_checkpoint, log_progress, run_command, sav
 
 
 def msa_spec(source: dict, rep: ReplicateSpec, cfg: RunConfig, alphabet: str) -> dict:
+    use_gpu = cfg.resolve_msa_device(probe=True) == "gpu"
     return stage_spec("msa", [source], cfg.tools.identity("supermuscle"),
                       msa_mode=cfg.msa_mode, alphabet=alphabet, requested_alphabet=cfg.alphabet,
                       perm=rep.perm, perturb=rep.perturb,
-                      threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus),
-                      gpu=cfg.resolve_msa_device(probe=True) == "gpu")
+                      threads=cfg.threads, gpus=parse_gpu_ids(cfg.gpus) if use_gpu else [],
+                      gpu=use_gpu)
 
 
 def run_msa_ensemble(
@@ -31,15 +32,15 @@ def run_msa_ensemble(
     alphabet: Optional[str] = None,
 ) -> List[Path]:
     """Generate stratified perturbation MSAs using external SuperMUSCLE."""
+    binary = cfg.tools.require("supermuscle", gpu=False)
     request_gpu = cfg.resolve_msa_device(probe=True) == "gpu"
-    binary = cfg.tools.require("supermuscle", gpu=request_gpu)
     alphabet = alphabet or cfg.alphabet
     source = file_record(input_fasta)
     if qc_fingerprint:
         source["upstream"] = qc_fingerprint
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir = cfg.output_dir / "work" / "logs" / "msa"
-    gpu_ids = parse_gpu_ids(cfg.gpus)
+    gpu_ids = parse_gpu_ids(cfg.gpus) if request_gpu else []
     gpu_pool: Optional["queue.Queue[str]"] = None
     if gpu_ids:
         gpu_pool = queue.Queue()
@@ -47,7 +48,7 @@ def run_msa_ensemble(
             gpu_pool.put(gid)
 
     total = len(replicates)
-    max_workers = cfg.effective_workers(total)
+    max_workers = cfg.effective_workers(total, probe=True)
     done_counter = [0]
     counter_lock = threading.Lock()
 

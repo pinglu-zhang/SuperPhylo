@@ -1,21 +1,15 @@
-# All-in-one SuperPhylo Docker image
+# Unified all-in-one SuperPhylo Docker image (Linux x86_64: CPU by default, --gpu enables CUDA 12)
 # Bundles: supermuscle + superfasttree + supermre + superphylo-diag + superphylo + zstd
 #
-# Build all-in-one CPU image (default):
+# Build unified all-in-one CPU + CUDA image (default):
 #   docker build -t superphylo:latest .
-#
-# Build all-in-one CUDA 12 image:
-#   docker build \
-#     --build-arg RUNTIME_IMAGE=nvidia/cuda:12.8.1-base-ubuntu22.04 \
-#     --build-arg SUPERMUSCLE_IMAGE=pingluzhang/supermuscle:1.0.0-cuda \
-#     --build-arg SUPERFASTTREE_IMAGE=pingluzhang/superfasttree:1.0.0-cuda \
-#     -t superphylo:cuda .
 #
 # Build core-only image (supermre + superphylo-diag + superphylo, no external alignment/tree engines):
 #   docker build --target core -t superphylo:core .
 #
-# Example runs:
-#   docker run --rm -v "$PWD:/data" superphylo:latest superphylo run -i /data/seqs.fa -o /data/out --device cpu
+# Example runs (same image works on both CPU-only and NVIDIA GPU hosts):
+#   docker run --rm -v "$PWD:/data" superphylo:latest superphylo run -i /data/seqs.fa -o /data/out
+#   docker run --rm --gpus all -v "$PWD:/data" superphylo:latest superphylo run -i /data/seqs.fa -o /data/out --gpu
 #   docker run --rm -v "$PWD:/data" superphylo:latest superphylo analyze /data/out --tax /data/taxonomy.tsv -o /data/out_tax
 
 ARG BASE_IMAGE=ubuntu:22.04
@@ -40,7 +34,9 @@ RUN ARCH=$(uname -m) && \
 
 FROM ${RUNTIME_IMAGE} AS core
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \

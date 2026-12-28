@@ -196,15 +196,18 @@ def _prepare_msa_inputs(
 
 def _run_settings(cfg, inputs, reps, *, dry_run):
     count = len(inputs) if cfg.msa_inputs else len(reps)
-    workers = cfg.effective_workers(count)
-    device = cfg.resolve_device(probe=not dry_run)
-    msa_device = cfg.resolve_msa_device(probe=not dry_run)
-    tree_device = cfg.resolve_tree_device(probe=not dry_run)
+    probe = not dry_run
+    workers = cfg.effective_workers(count, probe=probe)
+    device = cfg.resolve_device(probe=probe)
+    msa_device = cfg.resolve_msa_device(probe=probe)
+    tree_device = cfg.resolve_tree_device(probe=probe)
+    fallback_reasons = cfg.gpu_fallback_reasons() if probe else []
     config = {
         "requested_device": cfg.requested_device,
         "effective_device": device,
         "msa_device": msa_device,
         "tree_device": tree_device,
+        "gpu_fallback_reasons": fallback_reasons,
         "effective_workers": workers,
         "worker_threads_total": workers * cfg.threads,
         "input_fasta": str(cfg.input_fasta.resolve()) if cfg.input_fasta else None,
@@ -249,6 +252,8 @@ def _execution_plan(cfg, inputs, config):
 def _prepare_run(cfg, inputs, config, archive_paths):
     work = cfg.output_dir / "work"
     path = work / "run_config.json"
+    for reason in config.get("gpu_fallback_reasons") or []:
+        log_warning(f"GPU requested but unavailable ({reason}); falling back to CPU.", quiet=cfg.quiet)
     log_progress(
         f"Device requested={cfg.requested_device} effective={config['effective_device']} "
         f"(msa={config['msa_device']}, tree={config['tree_device']}), "
@@ -398,24 +403,28 @@ def _consensus(cfg, tree_files, trimmed_files, alphabet, work, summary):
     refit_inputs = [recorded_input(cached), file_record(trimmed_files[0])]
     if binary_raw is not None and binary_raw.is_file():
         refit_inputs.append(file_record(binary_raw))
+    use_gpu_refit = cfg.resolve_tree_device(probe=True) == "gpu"
+    refit_ext = "CUDA" if (use_gpu_refit and cfg.tree_engine == "superfasttree") else (
+        "AUTO" if cfg.tree_ext.upper() == "CUDA" else cfg.tree_ext
+    )
+    gpu_ids = parse_gpu_ids(cfg.gpus) if use_gpu_refit else []
     spec = stage_spec("refit", refit_inputs,
                       cfg.tools.identity(cfg.tree_engine), transfer=diag, model=cfg.tree_model,
                       alphabet=alphabet, tree_gamma=cfg.tree_gamma, double_precision=cfg.double_precision,
-                      threads=cfg.threads, tree_ext=cfg.tree_ext, gpus=parse_gpu_ids(cfg.gpus))
+                      threads=cfg.threads, tree_ext=refit_ext, gpus=gpu_ids)
     outputs = [refitted, meta, refit_log]
     previous = None if cfg.force else load_checkpoint(done, spec, outputs)
     if previous:
         summary["refit"] = read_json(meta)
         return refitted, previous
 
-    gpu_ids = parse_gpu_ids(cfg.gpus)
     result = refit_branch_lengths(
         raw, trimmed_files[0], refitted,
         tree_bin=cfg.tools.require(cfg.tree_engine),
         binary_nwk=binary_raw,
         model=cfg.tree_model, alphabet=alphabet,
         gamma=cfg.tree_gamma, double_precision=cfg.double_precision, threads=cfg.threads,
-        ext=cfg.tree_ext, gpu_id=gpu_ids[0] if gpu_ids else None,
+        ext=refit_ext, gpu_id=gpu_ids[0] if gpu_ids else None,
         diag_bin=cfg.tools.superphylo_diag, zstd_bin=cfg.tools.zstd, use_shm=cfg.use_shm, quiet=cfg.quiet,
         log_file=refit_log,
     )

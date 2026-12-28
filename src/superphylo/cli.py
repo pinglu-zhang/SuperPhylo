@@ -24,7 +24,7 @@ from .analysis.placement import evaluate_novel_placement_multi_rank
 from .analysis.report import generate_markdown_report
 from .analysis.taxonomy import evaluate_taxonomy_multi_rank
 from .analysis.topology import build_leaf_hash_map, inspect_tree
-from .config import PRESETS, RunConfig, ToolPaths, available_cpu_count, parse_gpu_ids
+from .config import PRESETS, RunConfig, ToolPaths, available_cpu_count, available_gpu_ids, parse_gpu_ids
 from .consensus import restore_leaf_ids
 from .pipeline import RUN_STAGES, run_pipeline
 from .qc import compute_fasta_seq_stats, load_seq_stats_tsv
@@ -57,7 +57,7 @@ def _expand_tree_args(raw: List[str]) -> List[Path]:
 def _detect_environment(engine: str = "superfasttree") -> Dict:
     """Inspect tools, CPU count, and NVIDIA GPU availability."""
     gpus: List[str] = []
-    if shutil.which("nvidia-smi"):
+    if available_gpu_ids() and shutil.which("nvidia-smi"):
         try:
             out = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -190,8 +190,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Substitution model: auto (lg for protein, gtr for nucleotide) or explicit (lg/wag/jtt/gtr/jc)",
     )
-    g_run_adv.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="Compute device mode")
-    g_run_adv.add_argument("--gpus", type=str, default=None, help="Comma-separated GPU IDs (e.g. 0,1,2)")
+    g_run_adv.add_argument("-gpu", "--gpu", action="store_true",
+                           help="Enable CUDA GPU acceleration (default: CPU; automatically falls back to CPU if no compatible GPU is available)")
+    g_run_adv.add_argument("--gpus", type=str, default=None,
+                           help="Comma-separated GPU IDs (e.g. 0,1,2); enables GPU with automatic CPU fallback if unavailable")
+    g_run_adv.add_argument("--device", choices=["cpu", "gpu", "auto"], default=None,
+                           help="Compute device mode (default: cpu; gpu/auto fall back to cpu if no compatible GPU is available)")
     g_run_adv.add_argument("-t", "--threads", type=int, default=None,
                            help="CPU threads per worker (default: auto, divided across concurrent workers)")
     g_run_adv.add_argument("--workers", type=int, default=1, help="Concurrent CPU replicate workers when --gpus is unset")
@@ -372,15 +376,23 @@ def _format_completion_summary(command: str, payload: Dict, *, out_dir: Optional
         hw = payload.get("hardware", {})
         gpus = hw.get("gpus") or []
         gpu_str = f"{len(gpus)} ({', '.join(gpus[:2])})" if gpus else "0"
+        probes = payload.get("probes") or {}
+        bins_cuda = bool((probes.get("supermuscle") or {}).get("gpu")
+                         and (probes.get(payload.get("engine", "superfasttree")) or {}).get("gpu"))
+        if payload.get("ready_gpu"):
+            gpu_status = "READY (pass --gpu or --gpus 0 to enable)"
+        elif bins_cuda and payload.get("ready_cpu"):
+            gpu_status = "STANDBY (unified CUDA binaries installed; no GPU on this host, --gpu falls back to CPU)"
+        else:
+            gpu_status = "UNAVAILABLE (CPU-only binaries; --gpu falls back to CPU)"
         lines = [
             f"SuperPhylo {payload.get('superphylo_version', __version__)} environment check",
             f"  Core engines (supermre, superphylo-diag) : {'READY' if payload.get('ready_core') else 'MISSING'}",
             f"  End-to-end CPU pipeline ({payload.get('engine', 'superfasttree')}) : {'READY' if payload.get('ready_cpu') else 'MISSING'}",
-            f"  End-to-end GPU pipeline                  : {'READY' if payload.get('ready_gpu') else 'UNAVAILABLE'}",
+            f"  End-to-end GPU pipeline                  : {gpu_status}",
             f"  Hardware                                 : {hw.get('cpu_threads', 0)} CPU threads, {gpu_str} GPU(s)",
             "  Tools:",
         ]
-        probes = payload.get("probes") or {}
         for name in ("supermuscle", "superfasttree", "veryfasttree", "supermre", "superphylo_diag", "zstd"):
             pr = probes.get(name)
             if not pr:
@@ -729,6 +741,9 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "run":
         if args.msa and args.replicates is not None:
             raise ValueError("--msa uses one replicate per resolved file. Omit -k/--replicates.")
+        if args.device == "cpu" and (args.gpu or args.gpus is not None):
+            raise ValueError("--device cpu cannot be combined with --gpu or --gpus")
+        requested_device = args.device or ("gpu" if (args.gpu or args.gpus is not None) else "cpu")
         preset = PRESETS[args.preset]
         replicates = args.replicates if args.replicates is not None else preset["replicates"]
         refit = args.refit or preset["refit_branch_lengths"]
@@ -751,7 +766,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             outgroup=outgroup,
             tree_engine=args.engine,
             tree_model=args.model,
-            requested_device=args.device,
+            requested_device=requested_device,
             msa_mode=args.msa_mode,
             alphabet=args.alphabet,
             gpus=args.gpus,

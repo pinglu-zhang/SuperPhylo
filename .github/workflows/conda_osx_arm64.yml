@@ -93,8 +93,8 @@ jobs:
             path: ${GITHUB_WORKSPACE}/src/muscle
 
           build:
-            number: 0
-            string: cpu_0
+            number: 200
+            string: osx_200
             script:
               - |
                 set -euxo pipefail
@@ -144,8 +144,8 @@ jobs:
             path: ${GITHUB_WORKSPACE}/src/superFastTree
 
           build:
-            number: 0
-            string: cpu_0
+            number: 200
+            string: osx_200
             script:
               - |
                 set -euxo pipefail

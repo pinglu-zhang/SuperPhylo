@@ -6,12 +6,14 @@ SuperPhylo 1.0.0 can be installed as an all-in-one bundle via **Conda** or **Doc
 
 ## 1. All-in-One Installation via Conda or Docker (Recommended)
 
-Both Conda and Docker bundle the complete toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Conda packages are available for **Linux x86_64** (`glibc >= 2.17`, `x86-64-v3`, CPU + CUDA 12 covering NVIDIA Volta `sm_70` through Blackwell `sm_120`), **macOS Apple Silicon (`osx-arm64`)**, and **Windows x86_64 (`win-64`)**.
+Both Conda and Docker distribute a **single unified installation** bundling `superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd` (no separate CPU vs. GPU variant to choose). Commands run on **CPU by default**; pass `--gpu` (or `-gpu` / `--gpus 0,1`) to enable CUDA 12 GPU acceleration, with automatic fallback to CPU if no compatible GPU is present.
+
+Prebuilt Conda packages cover **Linux x86_64** (unified CPU + CUDA 12, `glibc >= 2.17`, `x86-64-v3`, Volta `sm_70` through Blackwell `sm_120` — safe to install on GPU-less HPC login nodes and run with `--gpu` on GPU compute nodes), **macOS Apple Silicon (`osx-arm64`)**, and **Windows x86_64 (`win-64`)**.
 
 ### Conda (Python ≥ 3.9)
 
 ```bash
-# Auto-selects CUDA 12 engines on NVIDIA GPU hosts, or pure CPU on CPU-only hosts
+# Single unified installation for Linux (CPU + CUDA 12), macOS Apple Silicon, and Windows
 conda create -n superphylo -c malab -c conda-forge superphylo
 conda activate superphylo
 superphylo check --strict
@@ -20,22 +22,23 @@ superphylo check --strict
 ### Docker & Singularity / Apptainer
 
 ```bash
-# All-in-one CPU image
+# Single unified CPU + CUDA 12 image
 docker pull pingluzhang/superphylo:1.0.0
+
+# CPU run (default; works without NVIDIA drivers)
 docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
-  superphylo run -i /data/seqs.fa -o /data/out -t 16 --device cpu
+  superphylo run -i /data/seqs.fa -o /data/out -t 16
 
-# All-in-one CPU + CUDA 12.8 image
-docker pull pingluzhang/superphylo:1.0.0-cuda
-docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0-cuda \
-  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpus 0
+# CUDA GPU run (falls back to CPU if no compatible GPU is available)
+docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpu
 
-# Build locally from the repository Dockerfile (all-in-one CPU, CUDA, or core-only)
+# Build locally from the repository Dockerfile (unified all-in-one or core-only)
 docker build -t superphylo:latest .
 docker build --target core -t superphylo:core .
 
 # Singularity / Apptainer on HPC clusters
-singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
+singularity exec --nv docker://pingluzhang/superphylo:1.0.0 \
   superphylo check --strict
 ```
 

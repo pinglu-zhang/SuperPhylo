@@ -121,13 +121,13 @@ def parse_gpu_ids(gpus: Optional[str]) -> List[str]:
     return ids
 
 
-def has_cuda_hardware() -> bool:
-    """Detect whether at least one visible NVIDIA GPU is available."""
+def available_gpu_ids() -> List[str]:
+    """Return visible NVIDIA GPU indices reported by nvidia-smi (empty if disabled or absent)."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None and visible.strip() in ("", "-1", "NoDevFiles"):
-        return False
+        return []
     if not shutil.which("nvidia-smi"):
-        return False
+        return []
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
@@ -135,9 +135,14 @@ def has_cuda_hardware() -> bool:
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
-        return any(line.strip() for line in out.splitlines())
+        return [line.strip() for line in out.splitlines() if line.strip()]
     except Exception:
-        return False
+        return []
+
+
+def has_cuda_hardware() -> bool:
+    """Detect whether at least one visible NVIDIA GPU is available."""
+    return bool(available_gpu_ids())
 
 
 @dataclass
@@ -323,7 +328,7 @@ class RunConfig:
     until: str = "analyze"
     msa_mode: str = "super5"
     alphabet: str = "auto"
-    requested_device: str = "auto"
+    requested_device: Optional[str] = None
     max_gap_fraction: float = 0.90
     sanitize_ids: str = "auto"  # "auto" | "always" | "never"
     dedup: bool = False
@@ -365,8 +370,11 @@ class RunConfig:
             raise ValueError("--msa-mode must be super5 or align")
         if self.alphabet not in {"auto", "nucleotide", "protein"}:
             raise ValueError("--alphabet must be auto, nucleotide or protein")
+        ids = parse_gpu_ids(self.gpus)
+        if self.requested_device is None:
+            self.requested_device = "gpu" if (ids or self.tree_ext.upper() == "CUDA") else "cpu"
         if self.requested_device not in {"cpu", "gpu", "auto"}:
-            raise ValueError("--device must be auto, cpu or gpu")
+            raise ValueError("--device must be cpu, gpu or auto")
         if self.restore_duplicates and not self.dedup:
             raise ValueError("--restore-duplicates requires --dedup")
         if self.compact_work and self.keep_work:
@@ -384,53 +392,99 @@ class RunConfig:
                 raise ValueError(f"--outgroup cannot be combined with --root {self.root_method}")
         elif self.root_method in {"outgroup", "outgroup-tolerant"}:
             raise ValueError(f"--root {self.root_method} requires --outgroup")
-        ids = parse_gpu_ids(self.gpus)
-        if self.requested_device == "cpu":
-            if ids:
-                raise ValueError("--device cpu is incompatible with --gpus")
-            self.tree_ext = "NONE"
-        elif ids or self.requested_device == "gpu":
-            self.tree_ext = "CUDA"
+        if self.requested_device == "cpu" and ids:
+            raise ValueError("--device cpu is incompatible with --gpus")
 
     @property
     def effective_device(self) -> str:
         return self.resolve_device()
 
+    def gpu_fallback_reason(self, stage_tool: Optional[str] = None) -> Optional[str]:
+        """Return a human-readable fallback reason if GPU was requested but cannot be used."""
+        want_gpu = self.requested_device == "gpu" or self.tree_ext.upper() == "CUDA"
+        if not want_gpu:
+            return None
+        if stage_tool == "veryfasttree":
+            return "veryfasttree does not support CUDA"
+        if stage_tool in {"supermuscle", "superfasttree"}:
+            pr = self.tools.probe(stage_tool)
+            if pr["ok"] and not pr["gpu"]:
+                return f"{stage_tool} binary at {pr['path']} does not include CUDA support"
+        phys = available_gpu_ids()
+        if not phys:
+            return "no compatible NVIDIA GPU detected on this host"
+        ids = parse_gpu_ids(self.gpus)
+        if ids:
+            missing = [g for g in ids if g not in phys]
+            if missing:
+                return f"requested GPU ID(s) {','.join(missing)} not found (available: {','.join(phys)})"
+        return None
+
+    def gpu_fallback_reasons(self) -> List[str]:
+        """Collect unique fallback reasons across all active GPU-capable stages."""
+        reasons: List[str] = []
+        want_gpu = self.requested_device == "gpu" or self.tree_ext.upper() == "CUDA"
+        if not want_gpu:
+            return reasons
+        checks: List[str] = []
+        if self.msa_inputs is None and self.until != "qc":
+            checks.append("supermuscle")
+        if self.until in {"tree", "supermre", "analyze"}:
+            checks.append(self.tree_engine)
+        if not checks:
+            r = self.gpu_fallback_reason(None)
+            if r:
+                reasons.append(r)
+            return reasons
+        for tool in checks:
+            r = self.gpu_fallback_reason(tool)
+            if r and r not in reasons:
+                reasons.append(r)
+        return reasons
+
     def resolve_msa_device(self, *, probe: bool = True) -> str:
-        """Resolve MSA backend: uses GPU in auto mode when CUDA hardware & build exist."""
+        """Resolve MSA backend: CPU by default; GPU only when requested (or auto) and available."""
         if self.msa_inputs is not None or self.until == "qc":
             return "cpu"
-        if self.requested_device == "cpu":
+        ext = self.tree_ext.upper()
+        if ext not in {"AUTO", "CUDA"}:
             return "cpu"
-        if self.tree_ext.upper() == "CUDA":
-            return "gpu"
-        if self.tree_ext.upper() != "AUTO":
+        if self.requested_device == "cpu" and ext != "CUDA":
             return "cpu"
+        if self.requested_device == "gpu" or ext == "CUDA":
+            if not probe:
+                return "gpu"
+            return "cpu" if self.gpu_fallback_reason("supermuscle") else "gpu"
         if not probe:
             return "auto" if self.tools.supermuscle else "cpu"
         return "gpu" if (has_cuda_hardware() and self.tools.probe("supermuscle")["gpu"]) else "cpu"
 
     def resolve_tree_device(self, *, probe: bool = True) -> str:
-        """Resolve tree inference backend."""
+        """Resolve tree inference backend: CPU by default; GPU only when requested (or auto) and available."""
         if self.until in {"qc", "align", "trim"}:
             return "cpu"
-        if self.requested_device == "cpu":
+        ext = self.tree_ext.upper()
+        if ext not in {"AUTO", "CUDA"}:
             return "cpu"
-        if self.tree_ext.upper() == "CUDA":
-            return "gpu"
-        if self.tree_ext.upper() != "AUTO":
+        if self.requested_device == "cpu" and ext != "CUDA":
             return "cpu"
+        if self.requested_device == "gpu" or ext == "CUDA":
+            if not probe:
+                return "gpu" if self.tree_engine == "superfasttree" else "cpu"
+            return "cpu" if self.gpu_fallback_reason(self.tree_engine) else "gpu"
         if not probe:
             return "auto" if self.tree_engine == "superfasttree" and self.tools.superfasttree else "cpu"
-        return "gpu" if (has_cuda_hardware() and self.tools.probe(self.tree_engine)["gpu"]) else "cpu"
+        return "gpu" if (self.tree_engine == "superfasttree" and has_cuda_hardware()
+                         and self.tools.probe(self.tree_engine)["gpu"]) else "cpu"
 
     def resolve_device(self, *, probe: bool = True) -> str:
-        """Resolve explicit choices, deferring AUTO when a build has not been probed."""
-        if self.tree_ext.upper() == "CUDA":
-            return "gpu"
-        if self.tree_ext.upper() != "AUTO":
-            return "cpu"
+        """Resolve overall effective device across active stages."""
         if self.until in {"qc", "trim"}:
+            return "cpu"
+        ext = self.tree_ext.upper()
+        if ext not in {"AUTO", "CUDA"}:
+            return "cpu"
+        if self.requested_device == "cpu" and ext != "CUDA":
             return "cpu"
         stage_devs: List[str] = []
         if self.msa_inputs is None and self.until != "qc":
@@ -443,5 +497,12 @@ class RunConfig:
             return "auto"
         return "cpu"
 
-    def effective_workers(self, count: int) -> int:
-        return min(count, len(parse_gpu_ids(self.gpus)) or self.workers)
+    def effective_gpu_ids(self, *, probe: bool = True) -> List[str]:
+        """Return parsed GPU IDs only when GPU execution is active."""
+        if self.resolve_device(probe=probe) != "gpu":
+            return []
+        return parse_gpu_ids(self.gpus)
+
+    def effective_workers(self, count: int, *, probe: bool = False) -> int:
+        gpu_ids = self.effective_gpu_ids(probe=probe)
+        return min(count, len(gpu_ids) or self.workers)

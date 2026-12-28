@@ -29,30 +29,33 @@ The Python 3.9+ CLI uses only the standard library. The native C++17+OpenMP comm
 
 ## Quick Start
 
-### 1. Install via Conda or Docker (Recommended — All-in-One)
+### 1. Install via Conda or Docker (Recommended — Single Unified Package)
 
-Installing via Conda or Docker bundles the entire toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`). Prebuilt Conda packages are available for **Linux x86_64** (`glibc >= 2.17`, `x86-64-v3`, CPU + CUDA 12 covering Volta `sm_70` through Blackwell `sm_120`), **macOS Apple Silicon (`osx-arm64`)**, and **Windows x86_64 (`win-64`)**.
+Installing via Conda or Docker bundles the entire toolkit (`superphylo`, `supermre`, `superphylo-diag`, `supermuscle`, `superfasttree`, and `zstd`) into a **single unified installation** (no separate CPU vs. GPU build to choose). Every command runs on **CPU by default**; pass `--gpu` (or `-gpu` / `--gpus 0,1`) to enable CUDA 12 GPU acceleration, with automatic fallback to CPU if no compatible GPU is available.
+
+Prebuilt Conda packages cover **Linux x86_64** (unified CPU + CUDA 12, `glibc >= 2.17`, `x86-64-v3`, Volta `sm_70` through Blackwell `sm_120` — installs cleanly even on GPU-less HPC login nodes), **macOS Apple Silicon (`osx-arm64`)**, and **Windows x86_64 (`win-64`)**.
 
 ```bash
-# Conda (Python >= 3.9; auto-selects CUDA 12 on GPU hosts, or pure CPU on CPU-only hosts)
+# Conda (Python >= 3.9; single unified package — no separate CPU/CUDA install needed)
 conda create -n superphylo -c malab -c conda-forge superphylo
 conda activate superphylo
 superphylo check --strict
 ```
 
 ```bash
-# Docker — All-in-one CPU image
+# Docker — Single unified CPU + CUDA 12 image
 docker pull pingluzhang/superphylo:1.0.0
-docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
-  superphylo run -i /data/seqs.fa -o /data/out -t 16 --device cpu
 
-# Docker — All-in-one CPU + CUDA 12.8 image
-docker pull pingluzhang/superphylo:1.0.0-cuda
-docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0-cuda \
-  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpus 0
+# Run on CPU (default; works on any host without NVIDIA drivers)
+docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16
+
+# Run with CUDA GPU acceleration (automatically falls back to CPU if no compatible GPU is found)
+docker run --rm --gpus all -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/seqs.fa -o /data/out -t 16 --gpu
 
 # Singularity / Apptainer (HPC clusters)
-singularity exec --nv docker://pingluzhang/superphylo:1.0.0-cuda \
+singularity exec --nv docker://pingluzhang/superphylo:1.0.0 \
   superphylo check --strict
 ```
 
@@ -108,10 +111,11 @@ cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
 # Preview the execution plan without writing files or launching tools
 superphylo run -i seqs.fa -o out_dir --dry-run
 
-# Default balanced run (K=25, auto alphabet/model, auto CPU/GPU detection)
+# Default balanced run (K=25, auto alphabet/model, CPU by default)
 superphylo run -i seqs.fa -o out_dir
 
-# Multi-GPU run with ML branch-length refitting (preserves Proj20 collapse), rooting & taxonomy
+# Enable GPU acceleration (single GPU or multi-GPU; automatically falls back to CPU if unavailable)
+superphylo run -i seqs.fa -o out_dir --gpu
 superphylo run -i seqs.fa -o refit_dir --preset accurate --root minvar --tax taxonomy.tsv --gpus 0,1
 
 # Add taxonomy or convergence analysis to a completed run directory (auto-loads tree, replicates & QC)
