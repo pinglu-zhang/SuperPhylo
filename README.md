@@ -2,7 +2,6 @@
 
 [![CI](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml/badge.svg)](https://github.com/pinglu-zhang/SuperPhylo/actions/workflows/ci.yml)
 [![Conda](https://img.shields.io/conda/vn/malab/superphylo.svg)](https://anaconda.org/malab/superphylo)
-[![Conda Platforms](https://img.shields.io/conda/pn/malab/superphylo-core.svg?label=conda%20platforms)](https://anaconda.org/malab/superphylo)
 [![Docker](https://img.shields.io/docker/v/pingluzhang/superphylo?label=docker&sort=semver)](https://hub.docker.com/r/pingluzhang/superphylo)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](docs/INSTALLATION.md)
 [![glibc](https://img.shields.io/badge/glibc-%3E%3D%202.17-brightgreen.svg)](docs/INSTALLATION.md)
