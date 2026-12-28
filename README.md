@@ -59,7 +59,43 @@ singularity exec --nv docker://pingluzhang/superphylo:1.0.0 \
   superphylo check --strict
 ```
 
-### 2. Build from Source (Linux, macOS, and Windows)
+### 2. Run a Minimal Example (No External Files Needed)
+
+Right after installing via Conda, copy and run this self-contained 6-sequence end-to-end example (~1 second):
+
+```bash
+cat << 'EOF' > demo.fa
+>Taxon_A1
+MKTLLVAVLLALVSAQPKLVGGHQARTGTPDSKIVYFDVE
+>Taxon_A2
+MKTLLVAVLLALVSAPKLIGGHQARTGTPDSKIVYFDVE
+>Taxon_B1
+MKTFLIAVLLLVSAQPKLVGGHKARTGNPESKIVYYDVE
+>Taxon_B2
+MKTFLIAVLLLVSAQPKLVGGHRARTGNPESKIVYYDIE
+>Taxon_C1
+MKTVLVVVLALVSAQPKLAGGHEVRAGTPDSRIVYFDIE
+>Taxon_C2
+MKTVLVVVLALVSAQPKLAGGHQVRAGTPDSRIVYFDIE
+EOF
+
+# End-to-end alignment, ML tree ensemble (K=5), SuperMRE consensus, and diagnostics (CPU by default)
+superphylo run -i demo.fa -o demo_out -k 5 -t 4
+# Optional CUDA GPU acceleration (falls back to CPU if no compatible GPU is available):
+# superphylo run -i demo.fa -o demo_out -k 5 -t 4 --gpu
+
+cat demo_out/superphylo.nwk
+cat demo_out/report.md
+```
+
+Using Docker instead of Conda:
+
+```bash
+docker run --rm -v "$PWD:/data" pingluzhang/superphylo:1.0.0 \
+  superphylo run -i /data/demo.fa -o /data/demo_out -k 5 -t 4
+```
+
+### 3. Build from Source (Linux, macOS, and Windows)
 
 - **Consensus & diagnostics only (`supermre` / `superphylo analyze`)**: Requires a **C++17** compiler (Linux GCC 11+, macOS Apple Clang with optional Homebrew `libomp`, or Windows MSYS2 UCRT64 `g++`) and **Python 3.9+**.
 - **Full sequence-to-tree pipeline (`superphylo run`)**: Also install [SuperMUSCLE](https://github.com/pinglu-zhang/SuperMUSCLE) and [SuperFastTree](https://github.com/pinglu-zhang/SuperFastTree); see the [Installation Guide](docs/INSTALLATION.md) for Linux, macOS, and Windows setup (Windows GPU users can also run the prebuilt Linux CUDA images via **Docker Desktop** or **WSL2 + Conda**).
@@ -84,7 +120,7 @@ pip install -e .
 superphylo check
 ```
 
-### 3. Example Using 20 Taxa (No External Engines Required)
+### 4. Bundled 20-Taxon Example (Repository Checkout, No External Engines Required)
 
 The bundled [20-taxon example](examples/toy_20seq/README.md) includes six replicate trees so you can test `supermre` and `superphylo analyze` immediately:
 
@@ -105,7 +141,7 @@ cat /tmp/toy_demo_out/report.md
 cat /tmp/toy_demo_out/supplementary/rogue_taxa.tsv
 ```
 
-### 4. Common Workflows
+### 5. Common Workflows
 
 ```bash
 # Preview the execution plan without writing files or launching tools
